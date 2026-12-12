@@ -12,7 +12,7 @@ public class ContextManagingChatClientTests
     {
         using var fake = new FakeChatClient { InputTokens = _ => 208 };
         var counter = new EstimatingTokenCounter();
-        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter });
+        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         await client.GetResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -26,7 +26,7 @@ public class ContextManagingChatClientTests
     {
         using var fake = new FakeChatClient { InputTokens = _ => 208 };
         var counter = new EstimatingTokenCounter();
-        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter });
+        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         var updates = await client.GetStreamingResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken)
             .ToListAsync(TestContext.Current.CancellationToken);
@@ -40,7 +40,7 @@ public class ContextManagingChatClientTests
     {
         using var fake = new FakeChatClient();
         var counter = new EstimatingTokenCounter();
-        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter });
+        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         await client.GetResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken);
 
@@ -51,7 +51,7 @@ public class ContextManagingChatClientTests
     public async Task GetResponseAsync_PassesTheHistoryAndOptionsThroughUnchanged()
     {
         using var fake = new FakeChatClient();
-        using var client = new ContextManagingChatClient(fake);
+        using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { InjectTools = false });
         var options = new ChatOptions { Instructions = "Be brief." };
 
         var response = await client.GetResponseAsync(History, options, TestContext.Current.CancellationToken);

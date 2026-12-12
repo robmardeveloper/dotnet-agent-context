@@ -135,6 +135,25 @@ public class ToolResultCompressorTests
     }
 
     [Fact]
+    public void Compact_ResultAsAJsonString_IsSummarisedLineByLine()
+    {
+        // This is how FunctionInvokingChatClient returns a tool's string.
+        var history = History(6, null);
+        for (var i = 2; i < history.Count; i += 2)
+        {
+            var original = (FunctionResultContent)history[i].Contents[0];
+            history[i] = new ChatMessage(ChatRole.Tool,
+                [new FunctionResultContent(original.CallId, System.Text.Json.JsonSerializer.SerializeToElement(BigResult))]);
+        }
+
+        var result = new ToolResultCompressor(Options()).Compact(history, null);
+
+        var summary = result.Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().First().Result as string;
+        Assert.Contains("line 080", summary, StringComparison.Ordinal);
+        Assert.Contains("68 lines left out", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void IdFor_DependsOnTheCallIdAndTheText()
     {
         var a = ToolResultCompressor.IdFor(new FunctionResultContent("call-1", "text"));

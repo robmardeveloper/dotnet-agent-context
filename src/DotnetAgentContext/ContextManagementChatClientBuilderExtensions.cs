@@ -20,4 +20,22 @@ public static class ContextManagementChatClientBuilderExtensions
             return new ContextManagingChatClient(inner, options);
         });
     }
+
+    /// <summary>
+    /// Adds a <see cref="ContextManagingChatClient"/> with options you keep, so the same <see cref="ContextManagementOptions.Tools"/>
+    /// can be given to <c>UseFunctionInvocation</c>:
+    /// <code>
+    /// var context = new ContextManagementOptions();
+    /// var client = new ChatClientBuilder(model)
+    ///     .UseFunctionInvocation(configure: f => f.AdditionalTools = [.. context.Tools])
+    ///     .UseContextManagement(context)
+    ///     .Build();
+    /// </code>
+    /// </summary>
+    public static ChatClientBuilder UseContextManagement(this ChatClientBuilder builder, ContextManagementOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(options);
+        return builder.Use(inner => new ContextManagingChatClient(inner, options));
+    }
 }

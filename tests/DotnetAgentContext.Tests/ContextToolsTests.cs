@@ -1,0 +1,154 @@
+using System.Diagnostics.Metrics;
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace DotnetAgentContext.Tests;
+
+public class ContextToolsTests
+{
+    private const string Log = "Build started\nOrdersTests.Cancel failed: expected 2, got 3\nBuild finished";
+
+    private static ContextManagementOptions WithOneResult()
+    {
+        var options = new ContextManagementOptions();
+        options.Store.Save(new CompressedResult("ctx-00000001", "run_tests", Log, "[ctx-00000001] Compressed result of run_tests: 3 lines\n..."));
+        return options;
+    }
+
+    [Fact]
+    public void Restore_KnownId_ReturnsTheOriginal()
+    {
+        Assert.Equal(Log, ContextTools.Restore(WithOneResult(), " ctx-00000001 "));
+    }
+
+    [Fact]
+    public void Restore_UnknownId_SaysHowToFindTheRightOne()
+    {
+        var answer = ContextTools.Restore(WithOneResult(), "ctx-ffffffff");
+
+        Assert.Contains("No compressed result", answer, StringComparison.Ordinal);
+        Assert.Contains(ContextTools.SearchName, answer, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Search_FindsTheLineWithItsIdAndNumber()
+    {
+        Assert.Equal(
+            "[ctx-00000001] line 2: OrdersTests.Cancel failed: expected 2, got 3\n",
+            ContextTools.Search(WithOneResult(), "ORDERSTESTS"));
+    }
+
+    [Fact]
+    public void Search_EmptyQuery_ListsEveryResult()
+    {
+        Assert.Equal("[ctx-00000001] Compressed result of run_tests: 3 lines\n", ContextTools.Search(WithOneResult(), ""));
+    }
+
+    [Fact]
+    public void Search_NoMatch_SaysSo()
+    {
+        Assert.StartsWith("No compressed result contains", ContextTools.Search(WithOneResult(), "timeout"), StringComparison.Ordinal);
+        Assert.Equal("Nothing has been compressed yet.", ContextTools.Search(new ContextManagementOptions(), "x"));
+    }
+
+    [Fact]
+    public void Search_TooManyMatches_StopsAtTheLimit()
+    {
+        var options = new ContextManagementOptions();
+        options.Store.Save(new CompressedResult("ctx-00000002", "grep", string.Join("\n", Enumerable.Repeat("match", 50)), "s"));
+
+        var lines = ContextTools.Search(options, "match").Split('\n');
+
+        Assert.Equal(ContextTools.MaxSearchHits + 1, lines.Length);
+        Assert.StartsWith("[More matches left out", lines[^1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Client_AddsTheToolsOnceAndLeavesTheCallersOptionsAlone()
+    {
+        using var fake = new FakeChatClient();
+        using var client = new ContextManagingChatClient(fake);
+        var mine = AIFunctionFactory.Create(() => "ok", "run_tests");
+        var options = new ChatOptions { Tools = [mine] };
+
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], options, TestContext.Current.CancellationToken);
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")], null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(["run_tests", ContextTools.RestoreName, ContextTools.SearchName], fake.ReceivedOptions[0]!.Tools!.Select(t => t.Name));
+        Assert.Equal([ContextTools.RestoreName, ContextTools.SearchName], fake.ReceivedOptions[1]!.Tools!.Select(t => t.Name));
+        Assert.Equal([mine], options.Tools);
+    }
+
+    [Fact]
+    public async Task ToolLoop_ModelAsksForACompressedResult_GetsTheFullText()
+    {
+        var context = new ContextManagementOptions();
+        context.Store.Save(new CompressedResult("ctx-00000001", "run_tests", Log, "summary"));
+
+        // The fake model asks to restore once, then answers with what it got back.
+        using var fake = new FakeChatClient
+        {
+            Reply = history => history[^1].Contents.OfType<FunctionResultContent>().FirstOrDefault() is { } restored
+                ? new ChatMessage(ChatRole.Assistant, ToolResultCompressor.Text(restored))
+                : new ChatMessage(ChatRole.Assistant,
+                    [new FunctionCallContent("call-1", ContextTools.RestoreName, new Dictionary<string, object?> { ["id"] = "ctx-00000001" })]),
+        };
+        using var client = new ChatClientBuilder(fake)
+            .UseFunctionInvocation(configure: f => f.AdditionalTools = [.. context.Tools])
+            .UseContextManagement(context)
+            .Build();
+
+        var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "Why did it fail?")], null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(Log, response.Text);
+    }
+
+    [Fact]
+    public async Task Metrics_CountCompressionsSavedTokensAndRestores()
+    {
+        using var metrics = new ContextMetrics();
+        var options = new ContextManagementOptions
+        {
+            MaxContextTokens = 4_000,
+            CompressInBlocksOf = 1_000,
+            KeepRecentToolResults = 1,
+            Metrics = metrics,
+        };
+        var totals = new Dictionary<string, long>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Meter == metrics.Meter)
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            totals[instrument.Name] = totals.GetValueOrDefault(instrument.Name) + value);
+        listener.SetMeasurementEventCallback<int>((instrument, value, _, _) =>
+            totals[instrument.Name] = totals.GetValueOrDefault(instrument.Name) + value);
+        listener.Start();
+
+        using var fake = new FakeChatClient();
+        using var client = new ContextManagingChatClient(fake, options);
+        await client.GetResponseAsync(BigHistory(6), cancellationToken: TestContext.Current.CancellationToken);
+        ContextTools.Restore(options, options.Store.All()[0].Id);
+
+        Assert.True(totals["context.compressions"] > 0);
+        Assert.Equal(totals["context.request.tokens.before"] - totals["context.request.tokens.after"], totals["context.tokens.saved"]);
+        Assert.Equal(1, totals["context.restores"]);
+    }
+
+    private static List<ChatMessage> BigHistory(int calls)
+    {
+        var result = string.Join("\n", Enumerable.Range(1, 80).Select(i => $"line {i:D3} ".PadRight(50, 'x')));
+        var history = new List<ChatMessage> { new(ChatRole.User, "Why does the build fail?") };
+        for (var i = 1; i <= calls; i++)
+        {
+            history.Add(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent($"call-{i}", "run_tests")]));
+            history.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", result)]));
+        }
+
+        return history;
+    }
+}

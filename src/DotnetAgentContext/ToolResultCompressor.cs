@@ -170,10 +170,12 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
         working[position.Message] = copy;
     }
 
+    // FunctionInvokingChatClient hands back what a tool returns as JSON, so a string arrives as a JSON string.
     internal static string Text(FunctionResultContent result) => result.Result switch
     {
         null => "",
         string text => text,
+        JsonElement { ValueKind: JsonValueKind.String } json => json.GetString()!,
         var other => Json(other),
     };
 

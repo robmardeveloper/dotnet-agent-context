@@ -1,3 +1,5 @@
+using Microsoft.Extensions.AI;
+
 namespace DotnetAgentContext;
 
 /// <summary>Settings for <see cref="ContextManagingChatClient"/>.</summary>
@@ -24,6 +26,25 @@ public sealed class ContextManagementOptions
     /// <summary>Where the full text of compressed results is kept. By default in memory.</summary>
     public IContextStore Store { get; set; } = new InMemoryContextStore();
 
+    /// <summary>Where the metrics go. Pass one built with an <c>IMeterFactory</c> to use dependency injection.</summary>
+    public ContextMetrics Metrics { get; set; } = new();
+
+    /// <summary>
+    /// Adds <c>context_restore</c> and <c>context_search</c> to every request, so the model can ask for what was
+    /// compressed. Default true. They are added on every request, compressed or not, so the tool list never changes
+    /// and the provider's prompt cache is not broken.
+    /// </summary>
+    public bool InjectTools { get; set; } = true;
+
+    /// <summary>
+    /// <c>context_restore</c> and <c>context_search</c>, ready to run. The context layer tells the model about them,
+    /// but the layer that runs tools has to know them too: give them to
+    /// <see cref="FunctionInvokingChatClient.AdditionalTools"/>.
+    /// </summary>
+    public IReadOnlyList<AITool> Tools => tools ??= ContextTools.Create(this);
+
+    private IReadOnlyList<AITool>? tools;
+
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxContextTokens);
@@ -33,5 +54,6 @@ public sealed class ContextManagementOptions
         ArgumentOutOfRangeException.ThrowIfNegative(MinToolResultTokens);
         ArgumentNullException.ThrowIfNull(TokenCounter);
         ArgumentNullException.ThrowIfNull(Store);
+        ArgumentNullException.ThrowIfNull(Metrics);
     }
 }

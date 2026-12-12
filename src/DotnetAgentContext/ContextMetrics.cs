@@ -1,0 +1,57 @@
+using System.Diagnostics.Metrics;
+
+namespace DotnetAgentContext;
+
+/// <summary>
+/// OpenTelemetry metrics, published with <see cref="System.Diagnostics.Metrics"/>. Listen to the meter named
+/// <see cref="MeterName"/>, for example with <c>AddMeter("DotnetAgentContext")</c> in the OpenTelemetry SDK.
+/// </summary>
+public sealed class ContextMetrics : IDisposable
+{
+    /// <summary>The name of the meter.</summary>
+    public const string MeterName = "DotnetAgentContext";
+
+    private readonly Histogram<int> tokensBefore;
+    private readonly Histogram<int> tokensAfter;
+    private readonly Counter<long> tokensSaved;
+    private readonly Counter<long> compressions;
+    private readonly Counter<long> restores;
+    private readonly Counter<long> searches;
+
+    /// <summary>Creates the instruments, on a meter from <paramref name="meterFactory"/> if there is one.</summary>
+    public ContextMetrics(IMeterFactory? meterFactory = null)
+    {
+        Meter = meterFactory?.Create(MeterName) ?? new Meter(MeterName);
+        tokensBefore = Meter.CreateHistogram<int>("context.request.tokens.before", "{token}", "Estimated tokens of the history as the caller sent it.");
+        tokensAfter = Meter.CreateHistogram<int>("context.request.tokens.after", "{token}", "Estimated tokens of the history sent to the model.");
+        tokensSaved = Meter.CreateCounter<long>("context.tokens.saved", "{token}", "Estimated tokens taken out of requests by compression.");
+        compressions = Meter.CreateCounter<long>("context.compressions", "{result}", "Tool results compressed for the first time.");
+        restores = Meter.CreateCounter<long>("context.restores", "{call}", "Calls to context_restore. Tag found says if the id existed.");
+        searches = Meter.CreateCounter<long>("context.searches", "{call}", "Calls to context_search.");
+    }
+
+    /// <summary>The meter the instruments belong to.</summary>
+    public Meter Meter { get; }
+
+    internal void Compacted(Compaction compaction)
+    {
+        tokensBefore.Record(compaction.TokensBefore);
+        tokensAfter.Record(compaction.TokensAfter);
+        if (compaction.TokensBefore > compaction.TokensAfter)
+        {
+            tokensSaved.Add(compaction.TokensBefore - compaction.TokensAfter);
+        }
+
+        if (compaction.NewlyCompressed > 0)
+        {
+            compressions.Add(compaction.NewlyCompressed);
+        }
+    }
+
+    internal void Restored(bool found) => restores.Add(1, new KeyValuePair<string, object?>("found", found));
+
+    internal void Searched() => searches.Add(1);
+
+    /// <inheritdoc />
+    public void Dispose() => Meter.Dispose();
+}

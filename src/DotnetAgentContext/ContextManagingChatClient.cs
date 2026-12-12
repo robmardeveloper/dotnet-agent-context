@@ -34,7 +34,7 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     public override async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var history = compressor.Compact(Materialize(messages), options).Messages;
+        (var history, options) = Prepare(messages, options);
         var response = await base.GetResponseAsync(history, options, cancellationToken).ConfigureAwait(false);
         Learn(history, options, response.Usage);
         return response;
@@ -46,7 +46,7 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var history = compressor.Compact(Materialize(messages), options).Messages;
+        (var history, options) = Prepare(messages, options);
         UsageDetails? usage = null;
         await foreach (var update in base.GetStreamingResponseAsync(history, options, cancellationToken).ConfigureAwait(false))
         {
@@ -63,6 +63,35 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         }
 
         Learn(history, options, usage);
+    }
+
+    private (IReadOnlyList<ChatMessage> History, ChatOptions? Options) Prepare(
+        IEnumerable<ChatMessage> messages, ChatOptions? chatOptions)
+    {
+        chatOptions = WithContextTools(chatOptions);
+        var compaction = compressor.Compact(Materialize(messages), chatOptions);
+        this.options.Metrics.Compacted(compaction);
+        return (compaction.Messages, chatOptions);
+    }
+
+    // The caller's options are copied, never changed. Tools already there are not added twice.
+    private ChatOptions? WithContextTools(ChatOptions? chatOptions)
+    {
+        if (!this.options.InjectTools)
+        {
+            return chatOptions;
+        }
+
+        var existing = chatOptions?.Tools ?? [];
+        var missing = this.options.Tools.Where(tool => !existing.Any(e => e.Name == tool.Name)).ToList();
+        if (missing.Count == 0)
+        {
+            return chatOptions;
+        }
+
+        var copy = chatOptions?.Clone() ?? new ChatOptions();
+        copy.Tools = [.. existing, .. missing];
+        return copy;
     }
 
     private void Learn(IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, UsageDetails? usage)
