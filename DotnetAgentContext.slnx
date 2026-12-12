@@ -2,7 +2,11 @@
   <Folder Name="/src/">
     <Project Path="src/DotnetAgentContext/DotnetAgentContext.csproj" />
   </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/AgentConsole/AgentConsole.csproj" />
+  </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/AgentConsole.Tests/AgentConsole.Tests.csproj" />
     <Project Path="tests/DotnetAgentContext.Tests/DotnetAgentContext.Tests.csproj" />
   </Folder>
 </Solution>

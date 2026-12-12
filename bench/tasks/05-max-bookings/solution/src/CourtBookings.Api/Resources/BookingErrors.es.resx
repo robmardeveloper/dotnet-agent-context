@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="CourtNotFound" xml:space="preserve">
+    <value>Esa pista no existe.</value>
+  </data>
+  <data name="DurationNotAllowed" xml:space="preserve">
+    <value>Una reserva dura 60, 90 o 120 minutos.</value>
+  </data>
+  <data name="StartNotOnHalfHour" xml:space="preserve">
+    <value>Una reserva empieza en punto o a y media.</value>
+  </data>
+  <data name="StartsInThePast" xml:space="preserve">
+    <value>Esa hora ya ha pasado.</value>
+  </data>
+  <data name="TooFarAhead" xml:space="preserve">
+    <value>Solo se puede reservar con 7 días de antelación como máximo.</value>
+  </data>
+  <data name="SlotAlreadyTaken" xml:space="preserve">
+    <value>La pista ya está reservada a esa hora.</value>
+  </data>
+  <data name="BookingNotFound" xml:space="preserve">
+    <value>Esa reserva no existe.</value>
+  </data>
+  <data name="AlreadyCancelled" xml:space="preserve">
+    <value>Esa reserva ya está cancelada.</value>
+  </data>
+  <data name="AlreadyStarted" xml:space="preserve">
+    <value>Una reserva no se puede cancelar cuando ya ha empezado.</value>
+  </data>
+  <data name="TooManyBookings" xml:space="preserve">
+    <value>Solo puedes tener 3 reservas pendientes a la vez.</value>
+  </data>
+</root>

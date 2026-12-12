@@ -1,0 +1,1 @@
+An integration test fails: cancelling a booking that is already cancelled no longer returns the status code the API promises. Find the cause and fix the code, not the tests. When you are done, every test in the solution must pass.
