@@ -13,7 +13,7 @@ The API key is read from -KeyFile into this process only.
 #>
 param(
     [string[]] $Tasks,
-    [ValidateSet('none', 'reducer', 'context')] [string[]] $Variants = @('none', 'reducer', 'context'),
+    [ValidateSet('none', 'truncate', 'context')] [string[]] $Variants = @('none', 'truncate', 'context'),
     [int] $Repetitions = 1,
     [string] $Model = 'claude-haiku-5-5',
     [Parameter(Mandatory)] [double] $InputPerMTok,
@@ -76,7 +76,7 @@ $rows = @()
                 InputTokens = $r.inputTokens; CachedInputTokens = $r.cachedInputTokens
                 CacheWriteTokens = $r.cacheWriteTokens; OutputTokens = $r.outputTokens
                 LargestInput = $r.largestInput; Compressions = $r.compressions; Restores = $r.restores
-                Searches = $r.searches; Seconds = [Math]::Round($r.seconds, 1); CostUsd = [Math]::Round($cost, 4)
+                Searches = $r.searches; Truncations = $r.truncations; Seconds = [Math]::Round($r.seconds, 1); CostUsd = [Math]::Round($cost, 4)
                 Workspace = $workspace
             }
             $rows | Export-Csv $Out -NoTypeInformation -Encoding UTF8

@@ -10,8 +10,8 @@ internal enum Variant
     /// <summary>Nothing: the whole history goes to the model every time.</summary>
     None,
 
-    /// <summary>Microsoft's <see cref="MessageCountingChatReducer"/>, which keeps the last messages.</summary>
-    Reducer,
+    /// <summary>The plain baseline, <see cref="TruncatingChatClient"/>: keep the task and the newest messages that fit.</summary>
+    Truncate,
 
     /// <summary>This library.</summary>
     Context,
@@ -24,8 +24,6 @@ internal sealed record AgentSettings
     public int MaxContextTokens { get; init; } = 30_000;
 
     public int CompressInBlocksOf { get; init; } = 8_000;
-
-    public int ReducerMessages { get; init; } = 20;
 }
 
 /// <summary>What one run of the agent did and cost.</summary>
@@ -44,6 +42,7 @@ internal sealed record RunResult(
     int Compressions,
     int Restores,
     int Searches,
+    int Truncations,
     double Seconds);
 
 /// <summary>A small coding agent: one task, the coding tools and a tool loop, with the chosen context handling.</summary>
@@ -81,12 +80,11 @@ internal static class CodingAgent
                 invoker.AdditionalTools = [.. context.Tools];
             }
         });
+        TruncatingChatClient? truncating = null;
         builder = variant switch
         {
             Variant.Context => builder.UseContextManagement(context),
-#pragma warning disable MEAI001 // Microsoft marks its reducers as experimental. Here it is what we compare against.
-            Variant.Reducer => builder.UseChatReducer(new MessageCountingChatReducer(settings.ReducerMessages)),
-#pragma warning restore MEAI001
+            Variant.Truncate => builder.Use(inner => truncating = new TruncatingChatClient(inner, settings.MaxContextTokens)),
             _ => builder,
         };
 
@@ -123,6 +121,7 @@ internal static class CodingAgent
             context.Store.All().Count,
             calls.Count(c => c.Name == "context_restore"),
             calls.Count(c => c.Name == "context_search"),
+            truncating?.Truncations ?? 0,
             Math.Round(stopwatch.Elapsed.TotalSeconds, 1));
     }
 }

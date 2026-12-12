@@ -4,7 +4,7 @@ using Anthropic;
 using Anthropic.Models.Messages;
 using Microsoft.Extensions.AI;
 
-// Usage: AgentConsole --workspace <folder> --task <file> [--variant none|reducer|context] [--model <id>] [--out <file>]
+// Usage: AgentConsole --workspace <folder> --task <file> [--variant none|truncate|context] [--model <id>] [--out <file>]
 // The Anthropic client reads the API key from the ANTHROPIC_API_KEY environment variable.
 var arguments = Arguments.Parse(args);
 var workspace = arguments.Required("workspace");

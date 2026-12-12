@@ -17,6 +17,7 @@ public sealed class CodingAgentTests : IDisposable
 
     [Theory]
     [InlineData("None")]
+    [InlineData("Truncate")]
     [InlineData("Context")]
     public async Task RunAsync_ToolLoop_EditsTheFileAndAddsUpTheUsage(string variantName)
     {
