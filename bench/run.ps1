@@ -22,10 +22,15 @@ param(
     [Parameter(Mandatory)] [double] $OutputPerMTok,
     [Parameter(Mandatory)] [double] $BudgetUsd,
     [string] $KeyFile = 'C:\kit-secrets\api-key.txt',
-    [string] $Out = (Join-Path $PSScriptRoot ('results-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.csv'))
+    [string] $Out
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell leaves $PSScriptRoot empty while it reads the parameters, so the default is set here.
+if (-not $Out) {
+    $resultsFolder = New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'results')
+    $Out = Join-Path $resultsFolder ('results-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.csv')
+}
 Import-Module (Join-Path $PSScriptRoot 'Bench.psm1') -Force
 
 $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim()

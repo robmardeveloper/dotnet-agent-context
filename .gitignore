@@ -7,3 +7,6 @@ TestResults/
 *.trx
 *.nupkg
 artifacts/
+
+# Bench results: workspaces paths and costs of local runs.
+bench/results/
