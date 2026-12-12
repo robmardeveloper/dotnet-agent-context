@@ -1,0 +1,171 @@
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace DotnetAgentContext.Tests;
+
+public class ToolResultCompressorTests
+{
+    // 80 lines of 50 characters: about 1,000 tokens per result.
+    private static readonly string BigResult = string.Join("\n", Enumerable.Range(1, 80).Select(i => $"line {i:D3} ".PadRight(50, 'x')));
+
+    private static ContextManagementOptions Options() => new()
+    {
+        MaxContextTokens = 4_000,
+        CompressInBlocksOf = 1_000,
+        KeepRecentToolResults = 1,
+        MinToolResultTokens = 500,
+    };
+
+    /// <summary>A question followed by <paramref name="calls"/> tool calls, each with its own result message.</summary>
+    private static List<ChatMessage> History(int calls, string? result = null)
+    {
+        var history = new List<ChatMessage> { new(ChatRole.User, "Why does the build fail?") };
+        for (var i = 1; i <= calls; i++)
+        {
+            history.Add(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent($"call-{i}", "run_tests", new Dictionary<string, object?> { ["project"] = $"P{i}" })]));
+            history.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", result ?? BigResult)]));
+        }
+
+        return history;
+    }
+
+    private static List<string> ResultTexts(IReadOnlyList<ChatMessage> messages) =>
+        [.. messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Select(r => (string)r.Result!)];
+
+    [Fact]
+    public void Compact_UnderTheLimit_ChangesNothing()
+    {
+        var history = History(2);
+
+        var result = new ToolResultCompressor(Options()).Compact(history, null);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.Equal(history, result.Messages);
+    }
+
+    [Fact]
+    public void Compact_OverTheLimit_CompressesTheOldestFirstAndStopsBelowTheTarget()
+    {
+        var options = Options();
+        var history = History(6);
+
+        var result = new ToolResultCompressor(options).Compact(history, null);
+
+        var texts = ResultTexts(result.Messages);
+        var compressed = texts.Select(t => t != BigResult).ToList();
+        Assert.True(result.TokensBefore > options.MaxContextTokens);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens - options.CompressInBlocksOf);
+        Assert.Equal(result.NewlyCompressed, compressed.Count(c => c));
+        // Compressed results come first, then the untouched ones: oldest first.
+        Assert.Equal(compressed.OrderByDescending(c => c), compressed);
+        // The last result is never touched.
+        Assert.False(compressed[^1]);
+    }
+
+    [Fact]
+    public void Compact_SummaryKeepsTheCallIdAndTheStoreKeepsTheOriginal()
+    {
+        var options = Options();
+
+        var result = new ToolResultCompressor(options).Compact(History(6), null);
+
+        var first = result.Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().First();
+        Assert.Equal("call-1", first.CallId);
+        var summary = (string)first.Result!;
+        Assert.Contains("run_tests", summary, StringComparison.Ordinal);
+        Assert.Contains("line 001", summary, StringComparison.Ordinal);
+        Assert.Contains("line 080", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("line 040", summary, StringComparison.Ordinal);
+
+        var stored = Assert.Single(options.Store.All(), r => summary.StartsWith($"[{r.Id}]", StringComparison.Ordinal));
+        Assert.Equal(BigResult, stored.Original);
+        Assert.Equal(summary, stored.Summary);
+        Assert.Equal("run_tests", stored.ToolName);
+    }
+
+    [Fact]
+    public void Compact_TheSameHistoryTwice_GivesTheSameMessages()
+    {
+        var compressor = new ToolResultCompressor(Options());
+
+        var first = compressor.Compact(History(6), null);
+        var second = compressor.Compact(History(6), null);
+
+        Assert.Equal(ResultTexts(first.Messages), ResultTexts(second.Messages));
+        Assert.Equal(0, second.NewlyCompressed);
+        Assert.Equal(first.NewlyCompressed, second.Reused);
+    }
+
+    [Fact]
+    public void Compact_TheHistoryGrows_KeepsTheEarlierSummariesWordForWord()
+    {
+        var compressor = new ToolResultCompressor(Options());
+        var before = ResultTexts(compressor.Compact(History(6), null).Messages);
+
+        // One more tool call: the start of the conversation must not change, so the provider's cache still matches.
+        var after = ResultTexts(compressor.Compact(History(7), null).Messages);
+
+        Assert.Equal(before.Where(t => t != BigResult), after.Take(before.Count(t => t != BigResult)));
+    }
+
+    [Fact]
+    public void Compact_SmallResults_AreLeftAlone()
+    {
+        var options = Options();
+        options.MaxContextTokens = 200;
+        options.CompressInBlocksOf = 100;
+
+        var result = new ToolResultCompressor(options).Compact(History(10, "3 tests passed, 0 failed."), null);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.Empty(options.Store.All());
+    }
+
+    [Fact]
+    public void Compact_NeverChangesTheCallersHistory()
+    {
+        var history = History(6);
+        var copy = history.ToList();
+
+        new ToolResultCompressor(Options()).Compact(history, null);
+
+        Assert.Equal(copy, history);
+        Assert.All(ResultTexts(history), t => Assert.Equal(BigResult, t));
+    }
+
+    [Fact]
+    public void IdFor_DependsOnTheCallIdAndTheText()
+    {
+        var a = ToolResultCompressor.IdFor(new FunctionResultContent("call-1", "text"));
+
+        Assert.Equal(a, ToolResultCompressor.IdFor(new FunctionResultContent("call-1", "text")));
+        Assert.NotEqual(a, ToolResultCompressor.IdFor(new FunctionResultContent("call-2", "text")));
+        Assert.NotEqual(a, ToolResultCompressor.IdFor(new FunctionResultContent("call-1", "other")));
+        Assert.Matches("^ctx-[0-9a-f]{8}$", a);
+    }
+
+    [Fact]
+    public async Task Client_OverTheLimit_SendsTheCompressedHistoryToTheModel()
+    {
+        using var fake = new FakeChatClient();
+        using var client = new ContextManagingChatClient(fake, Options());
+
+        await client.GetResponseAsync(History(6), cancellationToken: TestContext.Current.CancellationToken);
+        await client.GetStreamingResponseAsync(History(6), cancellationToken: TestContext.Current.CancellationToken)
+            .ToListAsync(TestContext.Current.CancellationToken);
+
+        Assert.Contains(ResultTexts(fake.Received[0]), t => t != BigResult);
+        Assert.Equal(ResultTexts(fake.Received[0]), ResultTexts(fake.Received[1]));
+        Assert.NotEmpty(client.Store.All());
+    }
+
+    [Fact]
+    public void Options_BlockAsBigAsTheLimit_AreRejected()
+    {
+        using var fake = new FakeChatClient();
+        var options = new ContextManagementOptions { MaxContextTokens = 1_000, CompressInBlocksOf = 1_000 };
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ContextManagingChatClient(fake, options));
+    }
+}

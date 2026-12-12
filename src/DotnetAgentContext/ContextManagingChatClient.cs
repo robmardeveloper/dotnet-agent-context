@@ -5,28 +5,36 @@ namespace DotnetAgentContext;
 
 /// <summary>
 /// Sits in the <see cref="IChatClient"/> pipeline and manages the conversation context before each call.
-/// It measures every request with the <see cref="ContextManagementOptions.TokenCounter"/> and teaches the counter
-/// with the usage the provider reports back.
+/// When the history grows past <see cref="ContextManagementOptions.MaxContextTokens"/>, old tool results are replaced
+/// with short summaries and their full text goes to the <see cref="ContextManagementOptions.Store"/>. The caller's
+/// history is never modified. Every response's usage teaches the <see cref="ContextManagementOptions.TokenCounter"/>.
 /// </summary>
+/// <remarks>Put it after <c>UseFunctionInvocation</c> in the builder, so it sees every round of the tool loop.</remarks>
 public sealed class ContextManagingChatClient : DelegatingChatClient
 {
     private readonly ContextManagementOptions options;
+    private readonly ToolResultCompressor compressor;
 
     /// <summary>Wraps <paramref name="innerClient"/>.</summary>
     public ContextManagingChatClient(IChatClient innerClient, ContextManagementOptions? options = null)
         : base(innerClient)
     {
         this.options = options ?? new ContextManagementOptions();
+        this.options.Validate();
+        compressor = new ToolResultCompressor(this.options);
     }
 
     /// <summary>The counter in use, already corrected by the responses seen so far.</summary>
     public ITokenCounter TokenCounter => options.TokenCounter;
 
+    /// <summary>Where the full text of compressed tool results is kept.</summary>
+    public IContextStore Store => options.Store;
+
     /// <inheritdoc />
     public override async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var history = Materialize(messages);
+        var history = compressor.Compact(Materialize(messages), options).Messages;
         var response = await base.GetResponseAsync(history, options, cancellationToken).ConfigureAwait(false);
         Learn(history, options, response.Usage);
         return response;
@@ -38,7 +46,7 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var history = Materialize(messages);
+        var history = compressor.Compact(Materialize(messages), options).Messages;
         UsageDetails? usage = null;
         await foreach (var update in base.GetStreamingResponseAsync(history, options, cancellationToken).ConfigureAwait(false))
         {
