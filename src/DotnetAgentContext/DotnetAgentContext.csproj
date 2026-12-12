@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <PackageId>DotnetAgentContext</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>robmardeveloper</Authors>
+    <Description>Context management for AI agents in .NET: counts tokens and compresses old tool results in a way the model can undo.</Description>
+    <PackageTags>AI;agents;context;tokens;Microsoft.Extensions.AI</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.AI" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DotnetAgentContext.Tests" />
+  </ItemGroup>
+
+</Project>

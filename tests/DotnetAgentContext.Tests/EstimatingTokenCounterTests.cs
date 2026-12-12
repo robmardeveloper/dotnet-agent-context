@@ -1,0 +1,108 @@
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace DotnetAgentContext.Tests;
+
+public class EstimatingTokenCounterTests
+{
+    private static readonly ChatMessage[] Conversation =
+    [
+        new(ChatRole.User, "Run the tests and fix the one that fails."),
+        new(ChatRole.Assistant, [new FunctionCallContent("call-1", "run_tests", new Dictionary<string, object?> { ["filter"] = "Orders" })]),
+        new(ChatRole.Tool, [new FunctionResultContent("call-1", new string('x', 4_000))]),
+    ];
+
+    [Fact]
+    public void CountTokens_NoMessages_IsZero()
+    {
+        Assert.Equal(0, new EstimatingTokenCounter().CountTokens([]));
+    }
+
+    [Fact]
+    public void CountTokens_Text_IsAboutFourCharactersPerTokenPlusTheMessageOverhead()
+    {
+        var tokens = new EstimatingTokenCounter().CountTokens([new ChatMessage(ChatRole.User, new string('a', 400))]);
+
+        Assert.Equal(100 + EstimatingTokenCounter.TokensPerMessage, tokens);
+    }
+
+    [Fact]
+    public void CountTokens_ToolResults_AreCounted()
+    {
+        var tokens = new EstimatingTokenCounter().CountTokens(Conversation);
+
+        // The 4,000 character tool result alone is about 1,000 tokens.
+        Assert.InRange(tokens, 1_000, 1_100);
+    }
+
+    [Fact]
+    public void CountTokens_StructuredToolResult_IsCountedAsJson()
+    {
+        var result = new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call-1", new { Passed = 10, Failed = 2 })]);
+
+        Assert.True(new EstimatingTokenCounter().CountTokens([result]) > EstimatingTokenCounter.TokensPerMessage);
+    }
+
+    [Fact]
+    public void CountTokens_InstructionsAndTools_AreCounted()
+    {
+        var counter = new EstimatingTokenCounter();
+        var options = new ChatOptions
+        {
+            Instructions = new string('i', 400),
+            Tools = [AIFunctionFactory.Create((string filter) => "ok", "run_tests", "Runs the tests that match a filter.")],
+        };
+
+        var withoutOptions = counter.CountTokens(Conversation);
+        var withOptions = counter.CountTokens(Conversation, options);
+
+        Assert.True(withOptions - withoutOptions > 100 + EstimatingTokenCounter.TokensPerTool);
+    }
+
+    [Fact]
+    public void Observe_FirstResponse_SetsTheCorrection()
+    {
+        var counter = new EstimatingTokenCounter();
+        var raw = counter.CountTokens(Conversation);
+
+        counter.Observe(Conversation, null, raw * 2);
+
+        Assert.Equal(2, counter.Correction, 2);
+        Assert.Equal(raw * 2, counter.CountTokens(Conversation));
+    }
+
+    [Fact]
+    public void Observe_LaterResponses_AreAveragedIn()
+    {
+        var counter = new EstimatingTokenCounter();
+        var raw = counter.CountTokens(Conversation);
+
+        counter.Observe(Conversation, null, raw * 2);
+        counter.Observe(Conversation, null, raw);
+
+        Assert.Equal(1.5, counter.Correction, 2);
+    }
+
+    [Fact]
+    public void Observe_AbsurdUsage_IsClamped()
+    {
+        var counter = new EstimatingTokenCounter();
+
+        counter.Observe(Conversation, null, 1_000_000_000);
+
+        Assert.Equal(EstimatingTokenCounter.MaximumCorrection, counter.Correction);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void Observe_NoUsage_ChangesNothing(long actual)
+    {
+        var counter = new EstimatingTokenCounter();
+
+        counter.Observe(Conversation, null, actual);
+        counter.Observe([], null, 500);
+
+        Assert.Equal(1, counter.Correction);
+    }
+}

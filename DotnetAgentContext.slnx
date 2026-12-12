@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DotnetAgentContext/DotnetAgentContext.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DotnetAgentContext.Tests/DotnetAgentContext.Tests.csproj" />
+  </Folder>
+</Solution>
