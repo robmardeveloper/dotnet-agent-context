@@ -47,6 +47,35 @@ public class ContextToolsTests
     }
 
     [Fact]
+    public void Search_RanksTheLineWithTheRarestWordsFirstAndMatchesOtherFormsOfAWord()
+    {
+        var options = new ContextManagementOptions();
+        var chat = string.Join('\n',
+            "user: I went to the shop today.",
+            "user: The shop was busy, I bought bread at the shop.",
+            "user: I bought new running shoes at the sports shop.",
+            "user: My sister painted her bike blue.");
+        options.Store.Save(new CompressedResult("ctx-00000002", "conversation", chat, "[ctx-00000002] Summary"));
+
+        var lines = ContextTools.Search(options, "which shoe did I buy at a shop").Split('\n');
+
+        // "shoe" is in one line only, so that line beats the three that only have "shop" and "bought".
+        Assert.StartsWith("[ctx-00000002] line 3:", lines[0], StringComparison.Ordinal);
+        Assert.Contains("line 4: user: My sister painted her bike blue.",
+            ContextTools.Search(options, "bikes paint"), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("bikes", "bike")]
+    [InlineData("stories", "story")]
+    [InlineData("painted", "paint")]
+    [InlineData("running", "runn")]
+    [InlineData("glasses", "glass")]
+    [InlineData("bus", "bus")]
+    [InlineData("is", "is")]
+    public void Stem_CutsCommonEndings(string word, string stem) => Assert.Equal(stem, ContextTools.Stem(word));
+
+    [Fact]
     public void Search_LongLine_ShowsThePartAroundTheMatch()
     {
         var options = new ContextManagementOptions();

@@ -10,15 +10,18 @@ using MemoryBench;
 // A small LongMemEval run: long chat histories, one question each, answered with the whole history, with the newest
 // messages that fit, or with this library compressing the old messages. See docs/memory-plan.md.
 //
-//   MemoryBench select   --data <longmemeval_s_cleaned.json> --count 50 --seed <text> --out <ids.txt>
+//   MemoryBench select   --data <longmemeval_s_cleaned.json> --count 50 --seed <text> --out <ids.txt> [--within <ids.txt>]
 //   MemoryBench estimate --data <file> --ids <ids.txt> [--max-context 20000]
 //   MemoryBench run      --data <file> --ids <ids.txt> --out <results.jsonl> --budget <usd>
 //                        --input-per-mtok <usd> --cache-read-per-mtok <usd> --cache-write-per-mtok <usd> --output-per-mtok <usd>
-//                        [--variants none,truncate,context] [--max-context 20000] [--model claude-haiku-5-5]
-//   MemoryBench prefix   --data <file> --ids <ids.txt>                  (no API call)
+//                        [--variants none,truncate,context,summary] [--max-context 20000] [--model claude-haiku-5-5]
+//                        [--learn-from <earlier results.jsonl>]
+//   MemoryBench prefix   --data <file> --ids <ids.txt> [--variant context|summary]   (no API call)
 //   MemoryBench capture  --data <file> --ids <ids.txt> --out <folder> [--forward yes]
 //
-// prefix checks that the library's second request starts like the first, so the prompt cache works. capture writes
+// context replaces old messages with stubs and relies on search. summary has the same model write a summary of each
+// block (docs/summaries-plan.md). prefix checks that the library's second request starts like the first, so the
+// prompt cache works. estimate and prefix use a stand-in summarizer that keeps an eighth of each block. capture writes
 // the HTTP bodies of the first selected question, answered offline, or by the API with --forward yes.
 //
 // run reads the API key from the ANTHROPIC_API_KEY environment variable. It skips what the output file already has,
@@ -37,8 +40,10 @@ switch (args[0])
 {
     case "select":
     {
+        // With --within, the questions are picked among those ids only, for example a pilot out of an earlier run.
+        var within = arguments.Optional("within") is { } withinFile ? ReadIdsFrom(withinFile) : null;
         var all = new List<(string, string)>();
-        await foreach (var question in LongMemEval.ReadAsync(data))
+        await foreach (var question in LongMemEval.ReadAsync(data, within))
         {
             // Abstention questions are a group of their own, so the sample keeps their share too.
             all.Add((question.Id, question.IsAbstention ? question.Type + " (abstention)" : question.Type));
@@ -59,7 +64,7 @@ switch (args[0])
     {
         // What each variant sends on its first call, with the library's own token estimate. No API call.
         var counter = new EstimatingTokenCounter();
-        long full = 0, truncated = 0, compressed = 0;
+        long full = 0, truncated = 0, compressed = 0, summarized = 0;
         var count = 0;
         await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
         {
@@ -68,9 +73,13 @@ switch (args[0])
             var context = Bench.ContextOptions(maxContext);
             using var probe = new ContextManagingChatClient(new SizeProbe(context.TokenCounter), context);
             await probe.GetResponseAsync(messages);
+            compressed += SizeProbe.LastTokens;
+            var summary = Bench.ContextOptions(maxContext, summarizer: new EighthSummarizer());
+            using var summaryProbe = new ContextManagingChatClient(new SizeProbe(summary.TokenCounter), summary);
+            await summaryProbe.GetResponseAsync(messages);
+            summarized += SizeProbe.LastTokens;
             full += tokens;
             truncated += Math.Min(tokens, maxContext);
-            compressed += SizeProbe.LastTokens;
             count++;
         }
 
@@ -78,6 +87,7 @@ switch (args[0])
         Console.WriteLine($"  none:     {full:N0} (average {full / Math.Max(count, 1):N0})");
         Console.WriteLine($"  truncate: {truncated:N0}");
         Console.WriteLine($"  context:  {compressed:N0}, plus the calls that search and restore");
+        Console.WriteLine($"  summary:  {summarized:N0} (average {summarized / Math.Max(count, 1):N0}), with summaries an eighth of each block");
         return 0;
     }
 
@@ -87,15 +97,22 @@ switch (args[0])
         // model searches once and then answers. No API call.
         var stable = 0;
         var count = 0;
+        var withSummaries = arguments.Optional("variant") == "summary";
         await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
         {
-            var context = Bench.ContextOptions(maxContext);
+            var context = Bench.ContextOptions(maxContext, summarizer: withSummaries ? new EighthSummarizer() : null);
             var recorder = new SearchOnceRecorder();
             using var client = new ChatClientBuilder(recorder)
                 .UseFunctionInvocation(configure: invoker => invoker.AdditionalTools = [.. context.Tools])
                 .UseContextManagement(context)
                 .Build();
             await client.GetResponseAsync(question.ToMessages(), new ChatOptions { Instructions = Bench.Instructions });
+            if (recorder.Calls.Count < 2)
+            {
+                Console.WriteLine($"{question.Id}: only one call, nothing to compare.");
+                count++;
+                continue;
+            }
 
             var first = recorder.Calls[0];
             var second = recorder.Calls[1];
@@ -149,8 +166,9 @@ switch (args[0])
         return 2;
 }
 
-static HashSet<string> ReadIds(Arguments arguments) =>
-    [.. File.ReadAllLines(arguments.Required("ids")).Where(line => line.Length > 0)];
+static HashSet<string> ReadIds(Arguments arguments) => ReadIdsFrom(arguments.Required("ids"));
+
+static HashSet<string> ReadIdsFrom(string path) => [.. File.ReadAllLines(path).Where(line => line.Length > 0)];
 
 static bool Same(ChatMessage a, ChatMessage b) =>
     a.Role == b.Role && JsonSerializer.Serialize(a.Contents) == JsonSerializer.Serialize(b.Contents);
@@ -162,6 +180,7 @@ namespace MemoryBench
         None,
         Truncate,
         Context,
+        Summary,
     }
 
     /// <summary>One row of the results: one question answered with one variant, and its grade.</summary>
@@ -185,7 +204,9 @@ namespace MemoryBench
         double CostUsd,
         double JudgeCostUsd,
         double Seconds,
-        double EstimateCorrection);
+        double EstimateCorrection,
+        int SummaryCalls = 0,
+        double SummaryCostUsd = 0);
 
     internal static class Bench
     {
@@ -205,18 +226,44 @@ namespace MemoryBench
             when you need the details or the date of a session. Only say that you do not know after searching.
             """;
 
+        // Told only to the summary variant. The summaries hold the facts, so searching is for what they lack, and for
+        // counting or comparing across sessions, where one fact dropped by a summary changes the answer.
+        public const string SummaryVariantInstructions = """
+            Most of the earlier sessions are summarized to save space: each [ctx-...] message is a summary of many
+            messages, with the facts and dates they held. Answer from the summaries and the messages you can see. When a
+            detail you need is not there, or the question asks you to count, add up or compare things across sessions,
+            look for every mention with context_search, using a keyword or a short phrase, and try other words. Use
+            context_restore to read a block in full when you need its exact wording. Only say that you do not know after
+            searching.
+            """;
+
         public const int MaxOutputTokens = 1_024;
+
+        public const int MaxSummaryTokens = 2_048;
 
         public const int MaxToolRounds = 8;
 
-        public static ContextManagementOptions ContextOptions(int maxContext, EstimatingTokenCounter? counter = null) => new()
+        public static ContextManagementOptions ContextOptions(
+            int maxContext, EstimatingTokenCounter? counter = null, IChatClient? summarizer = null, string modelId = "claude-haiku-5-5") => new()
         {
             TokenCounter = counter ?? new EstimatingTokenCounter(),
+            MessageSummarizer = summarizer,
+            MessageSummarizerOptions = SummarizerOptions(modelId),
             CompressOldMessages = true,
             MaxContextTokens = maxContext,
             // Compress down to 90% of the limit, so this variant sends about as much as truncation, which fills it.
             CompressInBlocksOf = maxContext / 10,
             KeepRecentMessages = 10,
+        };
+
+        // Thinking off and a fixed output limit, as for the answers. No cache: each block is sent once.
+        public static ChatOptions SummarizerOptions(string modelId) => new()
+        {
+            Temperature = 0,
+            RawRepresentationFactory = _ => new MessageCreateParams
+            {
+                Model = modelId, MaxTokens = MaxSummaryTokens, Messages = [], Thinking = new ThinkingConfigDisabled(),
+            },
         };
 
         public static async Task<int> RunAsync(Arguments arguments, string data, int maxContext)
@@ -225,7 +272,7 @@ namespace MemoryBench
             var budget = Price(arguments, "budget");
             var prices = (In: Price(arguments, "input-per-mtok"), Read: Price(arguments, "cache-read-per-mtok"),
                 Write: Price(arguments, "cache-write-per-mtok"), Out: Price(arguments, "output-per-mtok"));
-            var variants = (arguments.Optional("variants") ?? "none,truncate,context").Split(',')
+            var variants = (arguments.Optional("variants") ?? "none,truncate,context,summary").Split(',')
                 .Select(v => Enum.Parse<Variant>(v, ignoreCase: true)).ToList();
             var modelId = arguments.Optional("model") ?? "claude-haiku-5-5";
             var ids = File.ReadAllLines(arguments.Required("ids")).Where(line => line.Length > 0).ToList();
@@ -244,6 +291,13 @@ namespace MemoryBench
             // estimate: about 1.34 times over the limit in real tokens, and the library would then compress again on
             // the second call and lose the prompt cache. Both found on the checks before the run, see the plan.
             var counter = new EstimatingTokenCounter();
+            // Without the none variant nothing teaches the estimate the real size of a whole history. --learn-from gives
+            // it the sizes none measured in an earlier run, so the other variants get the same room as they did then.
+            var learned = arguments.Optional("learn-from") is { } earlier
+                ? File.ReadAllLines(earlier).Select(line => JsonSerializer.Deserialize<Row>(line, json)!)
+                    .Where(row => row.Variant == nameof(Variant.None) && row.Error is null)
+                    .ToDictionary(row => row.Id, row => row.InputTokens)
+                : [];
             var questions = new Dictionary<string, Question>();
             await foreach (var question in LongMemEval.ReadAsync(data, ids.ToHashSet()))
             {
@@ -253,6 +307,13 @@ namespace MemoryBench
             // Question by question, every variant in turn, so if the budget runs out all variants have the same questions.
             foreach (var id in ids)
             {
+                if (!variants.Contains(Variant.None) && learned.TryGetValue(id, out var wholeHistory))
+                {
+                    var (noneClient, noneOptions) = Build(model, modelId, Variant.None, ContextOptions(maxContext), maxContext);
+                    noneClient.Dispose();
+                    counter.Observe(questions[id].ToMessages(), noneOptions, wholeHistory);
+                }
+
                 foreach (var variant in variants)
                 {
                     if (done.Any(row => row.Id == id && row.Variant == variant.ToString()))
@@ -291,7 +352,9 @@ namespace MemoryBench
             var started = DateTime.UtcNow;
             var correction = counter.Correction;
             var tally = new UsageTally(model);
-            var context = ContextOptions(maxContext, counter);
+            // The summaries go through a tally of their own, so their cost is known apart from the answer's.
+            var summaryTally = new UsageTally(model);
+            var context = ContextOptions(maxContext, counter, variant == Variant.Summary ? summaryTally : null, modelId);
             var (client, options) = Build(tally, modelId, variant, context, maxContext);
             ChatResponse? response = null;
             string? error = null;
@@ -315,7 +378,10 @@ namespace MemoryBench
             }
 
             var answer = response?.Text ?? "";
-            var cost = Cost(tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens, prices);
+            var summaryCost = Cost(summaryTally.InputTokens, summaryTally.CachedInputTokens, summaryTally.CacheWriteTokens,
+                summaryTally.OutputTokens, prices);
+            var cost = Cost(tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens, prices)
+                + summaryCost;
 
             var judgeOptions = new ChatOptions
             {
@@ -337,7 +403,7 @@ namespace MemoryBench
                 tally.LargestInput, context.Store.All().Count,
                 calls.Count(c => c.Name == "context_search"), calls.Count(c => c.Name == "context_restore"),
                 Math.Round(cost, 5), Math.Round(judgeCost, 5), Math.Round((DateTime.UtcNow - started).TotalSeconds, 1),
-                Math.Round(correction, 3));
+                Math.Round(correction, 3), summaryTally.Calls, Math.Round(summaryCost, 5));
         }
 
         // The same client and options for the run and the capture check.
@@ -347,7 +413,7 @@ namespace MemoryBench
             var builder = new ChatClientBuilder(model);
             builder = variant switch
             {
-                Variant.Context => builder
+                Variant.Context or Variant.Summary => builder
                     .UseFunctionInvocation(configure: invoker =>
                     {
                         invoker.MaximumIterationsPerRequest = MaxToolRounds;
@@ -362,8 +428,13 @@ namespace MemoryBench
             // which only happens with the tools.
             var options = new ChatOptions
             {
-                Instructions = variant == Variant.Context ? Instructions + "\n" + ContextInstructions : Instructions,
-                RawRepresentationFactory = _ => variant == Variant.Context
+                Instructions = variant switch
+                {
+                    Variant.Context => Instructions + "\n" + ContextInstructions,
+                    Variant.Summary => Instructions + "\n" + SummaryVariantInstructions,
+                    _ => Instructions,
+                },
+                RawRepresentationFactory = _ => variant is Variant.Context or Variant.Summary
                     ? new MessageCreateParams
                     {
                         Model = modelId, MaxTokens = MaxOutputTokens, Messages = [],
@@ -444,6 +515,27 @@ namespace MemoryBench
                     [new FunctionCallContent("call-1", "context_search", new Dictionary<string, object?> { ["query"] = "the" })])
                 : new ChatMessage(ChatRole.Assistant, "An answer.");
             return Task.FromResult(new ChatResponse(reply));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(System.Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>A summarizer stand-in for the checks with no API call: it answers with an eighth of the block.</summary>
+    internal sealed class EighthSummarizer : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var text = messages.Last().Text;
+            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, text[..(text.Length / 8)])));
         }
 
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(

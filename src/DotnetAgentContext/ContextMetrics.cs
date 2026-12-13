@@ -17,6 +17,7 @@ public sealed class ContextMetrics : IDisposable
     private readonly Counter<long> compressions;
     private readonly Counter<long> restores;
     private readonly Counter<long> searches;
+    private readonly Counter<long> summaries;
 
     /// <summary>Creates the instruments, on a meter from <paramref name="meterFactory"/> if there is one.</summary>
     public ContextMetrics(IMeterFactory? meterFactory = null)
@@ -28,6 +29,7 @@ public sealed class ContextMetrics : IDisposable
         compressions = Meter.CreateCounter<long>("context.compressions", "{result}", "Tool results compressed for the first time.");
         restores = Meter.CreateCounter<long>("context.restores", "{call}", "Calls to context_restore. Tag found says if the id existed.");
         searches = Meter.CreateCounter<long>("context.searches", "{call}", "Calls to context_search.");
+        summaries = Meter.CreateCounter<long>("context.summaries", "{block}", "Blocks of old messages sent to the summarizer. Tag ok says if a summary came back and was used.");
     }
 
     /// <summary>The meter the instruments belong to.</summary>
@@ -51,6 +53,10 @@ public sealed class ContextMetrics : IDisposable
     internal void Restored(bool found) => restores.Add(1, new KeyValuePair<string, object?>("found", found));
 
     internal void Searched() => searches.Add(1);
+
+    internal void Summarized() => summaries.Add(1, new KeyValuePair<string, object?>("ok", true));
+
+    internal void SummaryFailed() => summaries.Add(1, new KeyValuePair<string, object?>("ok", false));
 
     /// <inheritdoc />
     public void Dispose() => Meter.Dispose();

@@ -6,7 +6,7 @@ using Microsoft.Extensions.AI;
 namespace DotnetAgentContext;
 
 /// <summary>
-/// Replaces blocks of old conversation messages with one short message each and keeps the full text in an
+/// Replaces blocks of old conversation messages with one message each and keeps the full text in an
 /// <see cref="IContextStore"/>, where <c>context_search</c> and <c>context_restore</c> can reach it.
 /// </summary>
 /// <remarks>
@@ -14,11 +14,17 @@ namespace DotnetAgentContext;
 /// results are left to <see cref="ToolResultCompressor"/>, and the last
 /// <see cref="ContextManagementOptions.KeepRecentMessages"/> messages are never touched.
 /// <para>
+/// With a <see cref="ContextManagementOptions.MessageSummarizer"/>, the message that replaces a block is a summary
+/// written by that model, which keeps the facts word for word, so the model can answer from it without searching.
+/// Without one, it is a stub cut from the text that says how many messages were taken out.
+/// </para>
+/// <para>
 /// Blocks are cut by characters, not by the token estimate, because the estimate corrects itself between requests and
-/// the blocks must not move: the same old messages always make the same block with the same summary, so the start of
-/// the conversation stays identical and the provider's prompt cache keeps working. A block ends when it reaches
-/// <see cref="ContextManagementOptions.MessageBlockCharacters"/> or when a message that is not plain text comes next.
-/// The last block before the protected messages is still growing, so it is not compressed yet.
+/// the blocks must not move: the same old messages always make the same block, and its summary is made once and kept
+/// in the store, so the start of the conversation stays identical and the provider's prompt cache keeps working. A
+/// block ends when it reaches <see cref="ContextManagementOptions.MessageBlockCharacters"/> or when a message that is
+/// not plain text comes next. The last block before the protected messages is still growing, so it is not compressed
+/// yet.
 /// </para>
 /// It works in the same two steps as <see cref="ToolResultCompressor"/>: reuse every summary made before, then
 /// compress more, oldest first, only if the history is still over the limit.
@@ -28,9 +34,34 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     /// <summary>The name stored as the "tool" of a compressed block, so search results can tell blocks apart.</summary>
     public const string SourceName = "conversation";
 
+    /// <summary>
+    /// What a written summary is expected to save, as a share of the block, when choosing how many blocks to summarize
+    /// at once. Summaries aim at an eighth of the block. A lower guess picks a block too many rather than one too few.
+    /// </summary>
+    internal const double ExpectedSummarySaving = 0.8;
+
+    /// <summary>The rules the summarizer gets. After billion-context's compression rules, in our own words.</summary>
+    public const string SummaryInstructions = """
+        You summarize a part of a conversation so that it can be taken out of the context. Your summary replaces it:
+        what you leave out can only be found again by searching the original.
+
+        Rules:
+        - Keep word for word every name (people, pets, places, products, brands, shops, organizations, titles), every
+          number, amount, price, quantity, size, date, time and duration.
+        - Keep every fact the user gives about themselves: what they did, bought, own, plan, like or dislike, their
+          habits, family, work and health, and every change to something said before (moved, sold, switched, no longer).
+        - Keep what the assistant answered or recommended when it is specific: names, numbers, lists of items, steps.
+        - If the text shows dates or times, keep them, and keep each fact with the date it was said.
+        - Drop greetings, filler, generic advice and repetition.
+        - Write short plain lines, in the order of the conversation, grouped by date when there are dates. Say who said
+          each fact (the user or the assistant). Do not add anything that is not in the text, and do not comment.
+        - Aim for about one eighth of the length of the original.
+        """;
+
     private const string MessageSeparator = "\n\n";
 
-    public Compaction Compact(IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions)
+    public async Task<Compaction> CompactAsync(
+        IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, CancellationToken cancellationToken = default)
     {
         var counter = options.TokenCounter;
         var before = counter.CountTokens(history, chatOptions);
@@ -54,30 +85,130 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             return new Compaction(messages, before, tokens, 0, reused);
         }
 
-        // Step 2: compress more blocks, oldest first, until the history is below the target.
+        // Step 2: compress more blocks, oldest first, until the history is below the target. Written summaries take a
+        // model call each, so the blocks that seem needed are summarized together, then the size is checked again.
         var target = options.MaxContextTokens - options.CompressInBlocksOf;
         var compressed = 0;
-        foreach (var block in blocks)
+        var tried = new HashSet<int>();
+        while (tokens > target)
         {
-            if (tokens <= target)
+            var batch = NextBatch(blocks, summaries, tried, tokens - target);
+            if (batch.Count == 0)
             {
                 break;
             }
 
-            if (summaries.ContainsKey(block.Start) || TryCompress(block) is not { } compression)
+            var made = await CompressAllAsync(batch, cancellationToken).ConfigureAwait(false);
+            for (var i = 0; i < batch.Count; i++)
             {
-                continue;
-            }
+                if (made[i] is not { } compression)
+                {
+                    continue;
+                }
 
-            options.Store.Save(compression.Entry);
-            summaries[block.Start] = (block, compression.Entry.Summary);
-            tokens -= compression.Saved;
-            compressed++;
+                options.Store.Save(compression.Entry);
+                summaries[batch[i].Start] = (batch[i], compression.Entry.Summary);
+                tokens -= compression.Saved;
+                compressed++;
+            }
         }
 
         messages = Build(history, summaries);
         return new Compaction(messages, before, counter.CountTokens(messages, chatOptions), compressed, reused);
     }
+
+    // The oldest blocks not compressed yet whose expected saving covers the excess. Without a summarizer the saving
+    // is exact and only one block is taken at a time, as the stub costs nothing to make.
+    private List<Block> NextBatch(
+        List<Block> blocks, Dictionary<int, (Block Block, string Summary)> summaries, HashSet<int> tried, int excess)
+    {
+        var batch = new List<Block>();
+        var expected = 0.0;
+        foreach (var block in blocks)
+        {
+            if (summaries.ContainsKey(block.Start) || !tried.Add(block.Start))
+            {
+                continue;
+            }
+
+            batch.Add(block);
+            expected += options.MessageSummarizer is null ? excess : Tokens(block.Text) * ExpectedSummarySaving;
+            if (expected >= excess)
+            {
+                break;
+            }
+        }
+
+        return batch;
+    }
+
+    private async Task<(CompressedResult Entry, int Saved)?[]> CompressAllAsync(List<Block> batch, CancellationToken cancellationToken)
+    {
+        if (options.MessageSummarizer is not { } summarizer)
+        {
+            return [.. batch.Select(TryCompress)];
+        }
+
+        using var gate = new SemaphoreSlim(options.MaxParallelSummaries);
+        return await Task.WhenAll(batch.Select(async block =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await TrySummarizeAsync(summarizer, block, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        })).ConfigureAwait(false);
+    }
+
+    private async Task<(CompressedResult Entry, int Saved)?> TrySummarizeAsync(
+        IChatClient summarizer, Block block, CancellationToken cancellationToken)
+    {
+        var originalTokens = Tokens(block.Text);
+        if (originalTokens < options.MinToolResultTokens)
+        {
+            return null;
+        }
+
+        string written;
+        try
+        {
+            var chatOptions = options.MessageSummarizerOptions?.Clone() ?? new ChatOptions();
+            chatOptions.Instructions = SummaryInstructions;
+            chatOptions.Tools = null;
+            var response = await summarizer.GetResponseAsync(
+                [new ChatMessage(ChatRole.User, "The part of the conversation to summarize:\n\n" + block.Text)],
+                chatOptions, cancellationToken).ConfigureAwait(false);
+            written = response.Text.Trim();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A failed summary must not break the chat: the block gets the stub, which loses nothing, since the full
+            // text is in the store either way.
+            options.Metrics.SummaryFailed();
+            return TryCompress(block);
+        }
+
+        var summary = WrittenSummary(block, written);
+        var saved = originalTokens - Tokens(summary);
+        if (written.Length == 0 || saved <= 0)
+        {
+            options.Metrics.SummaryFailed();
+            return TryCompress(block);
+        }
+
+        options.Metrics.Summarized();
+        return (new CompressedResult(block.Id, SourceName, block.Text, summary), saved);
+    }
+
+    /// <summary>The message that replaces a block summarized by the model.</summary>
+    internal static string WrittenSummary(Block block, string written) =>
+        string.Create(CultureInfo.InvariantCulture,
+            $"[{block.Id}] Summary of {block.Count} earlier messages. {ContextTools.RestoreName} with id \"{block.Id}\" gives them in full.\n")
+        + written;
 
     /// <summary>Consecutive old text messages, from index <paramref name="Start"/>, <paramref name="Count"/> of them.</summary>
     internal sealed record Block(int Start, int Count, string Text, string Id, string First, string Last);

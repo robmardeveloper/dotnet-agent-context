@@ -33,23 +33,23 @@ public class ConversationCompressorTests
     private static bool IsSummary(ChatMessage message) => message.Text.StartsWith("[ctx-", StringComparison.Ordinal);
 
     [Fact]
-    public void Compact_UnderTheLimit_ChangesNothing()
+    public async Task Compact_UnderTheLimit_ChangesNothing()
     {
         var history = Chat(10);
 
-        var result = new ConversationCompressor(Options()).Compact(history, null);
+        var result = await new ConversationCompressor(Options()).CompactAsync(history, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(0, result.NewlyCompressed);
         Assert.Equal(history, result.Messages);
     }
 
     [Fact]
-    public void Compact_OverTheLimit_ReplacesOldBlocksAndKeepsTheRest()
+    public async Task Compact_OverTheLimit_ReplacesOldBlocksAndKeepsTheRest()
     {
         var options = Options();
         var history = Chat(40);
 
-        var result = new ConversationCompressor(options).Compact(history, null);
+        var result = await new ConversationCompressor(options).CompactAsync(history, null, TestContext.Current.CancellationToken);
 
         Assert.True(result.TokensBefore > options.MaxContextTokens);
         Assert.True(result.TokensAfter <= options.MaxContextTokens - options.CompressInBlocksOf);
@@ -63,11 +63,11 @@ public class ConversationCompressorTests
     }
 
     [Fact]
-    public void Compact_KeepsTheFullTextInTheStoreAndCountsTheMessages()
+    public async Task Compact_KeepsTheFullTextInTheStoreAndCountsTheMessages()
     {
         var options = Options();
 
-        var result = new ConversationCompressor(options).Compact(Chat(40), null);
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(40), null, TestContext.Current.CancellationToken);
 
         var summary = result.Messages.First(IsSummary).Text;
         var stored = options.Store.All()[0];
@@ -81,15 +81,15 @@ public class ConversationCompressorTests
     }
 
     [Fact]
-    public void Compact_NextRequest_ReusesTheSameSummariesSoTheCachedStartDoesNotChange()
+    public async Task Compact_NextRequest_ReusesTheSameSummariesSoTheCachedStartDoesNotChange()
     {
         var options = Options();
         var compressor = new ConversationCompressor(options);
         var history = Chat(40);
-        var first = compressor.Compact(history, null);
+        var first = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
 
         history.Add(new ChatMessage(ChatRole.User, "One more question."));
-        var second = compressor.Compact(history, null);
+        var second = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(first.NewlyCompressed, second.Reused);
         Assert.Equal(0, second.NewlyCompressed);
@@ -147,5 +147,128 @@ public class ConversationCompressorTests
         await client.GetResponseAsync(history, cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(history, fake.Received[0]);
+    }
+    /// <summary>A summarizer that answers with a fixed text and keeps what it was asked, or fails on demand.</summary>
+    private sealed class FakeSummarizer(Func<string, string> answer) : IChatClient
+    {
+        private int running;
+
+        public List<(string Text, ChatOptions? Options)> Requests { get; } = [];
+
+        public int MostAtOnce { get; private set; }
+
+        public async Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            var now = Interlocked.Increment(ref running);
+            lock (Requests)
+            {
+                MostAtOnce = Math.Max(MostAtOnce, now);
+                Requests.Add((messages.Last().Text, options));
+            }
+
+            await Task.Delay(20, cancellationToken);
+            Interlocked.Decrement(ref running);
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, answer(messages.Last().Text)));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    // The first words of the first message of the block, as a stand-in for a real summary.
+    private static string FirstWords(string block) => "- the user said " + block.Split('\n')[2][..20];
+
+    [Fact]
+    public async Task Compact_WithASummarizer_ReplacesEachBlockWithItsSummaryAndKeepsTheOriginal()
+    {
+        var options = Options();
+        var summarizer = new FakeSummarizer(FirstWords);
+        options.MessageSummarizer = summarizer;
+        options.MessageSummarizerOptions = new ChatOptions { ModelId = "small-model", MaxOutputTokens = 300 };
+
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(40), null, TestContext.Current.CancellationToken);
+
+        Assert.True(result.NewlyCompressed > 0);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens - options.CompressInBlocksOf);
+        var stored = options.Store.All()[0];
+        var summary = result.Messages.First(IsSummary).Text;
+        Assert.Equal(stored.Summary, summary);
+        Assert.StartsWith($"[{stored.Id}] Summary of 4 earlier messages.", summary, StringComparison.Ordinal);
+        Assert.EndsWith("- the user said user: message 000 xx", summary, StringComparison.Ordinal);
+        Assert.Contains("assistant: message 003", stored.Original, StringComparison.Ordinal);
+        // The caller's options are used, with the library's rules and no tools.
+        var request = summarizer.Requests[0];
+        Assert.Equal("small-model", request.Options!.ModelId);
+        Assert.Equal(300, request.Options.MaxOutputTokens);
+        Assert.Equal(ConversationCompressor.SummaryInstructions, request.Options.Instructions);
+        Assert.Null(request.Options.Tools);
+        Assert.Null(options.MessageSummarizerOptions.Instructions);
+    }
+
+    [Fact]
+    public async Task Compact_WithASummarizer_SummarizesEachBlockOnceAndReusesItWordForWord()
+    {
+        var options = Options();
+        var summarizer = new FakeSummarizer(FirstWords);
+        options.MessageSummarizer = summarizer;
+        var compressor = new ConversationCompressor(options);
+        var history = Chat(40);
+        var first = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+        var calls = summarizer.Requests.Count;
+
+        history.Add(new ChatMessage(ChatRole.User, "One more question."));
+        var second = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(calls, summarizer.Requests.Count);
+        Assert.Equal(first.NewlyCompressed, second.Reused);
+        // The request starts with the same text as before, so the provider's prompt cache can be read.
+        var firstTexts = first.Messages.Select(m => (m.Role, m.Text)).ToList();
+        Assert.Equal(firstTexts, second.Messages.Select(m => (m.Role, m.Text)).Take(firstTexts.Count));
+    }
+
+    [Fact]
+    public async Task Compact_WithASummarizer_SummarizesSeveralBlocksAtOnceAndKeepsTheirOrder()
+    {
+        var options = Options();
+        options.MaxContextTokens = 3_000;
+        options.CompressInBlocksOf = 500;
+        options.MaxParallelSummaries = 3;
+        var summarizer = new FakeSummarizer(FirstWords);
+        options.MessageSummarizer = summarizer;
+
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(60), null, TestContext.Current.CancellationToken);
+
+        Assert.True(summarizer.MostAtOnce > 1);
+        Assert.True(summarizer.MostAtOnce <= 3);
+        var summaries = result.Messages.Where(IsSummary).Select(m => m.Text).ToList();
+        Assert.Equal(summaries.Count, result.NewlyCompressed);
+        // Block n starts with message 4n, so its summary names that message, in order.
+        for (var n = 0; n < summaries.Count; n++)
+        {
+            Assert.EndsWith($"message {4 * n:D3} xx", summaries[n], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Compact_SummarizerFailsOrAnswersNothing_TheBlockGetsTheStubAndTheChatGoesOn()
+    {
+        var options = Options();
+        var asked = 0;
+        options.MessageSummarizer = new FakeSummarizer(_ => Interlocked.Increment(ref asked) == 1
+            ? throw new HttpRequestException("rate limited")
+            : "");
+
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(40), null, TestContext.Current.CancellationToken);
+
+        Assert.True(result.NewlyCompressed > 0);
+        Assert.All(result.Messages.Where(IsSummary), m => Assert.Contains("earlier messages compressed", m.Text, StringComparison.Ordinal));
     }
 }

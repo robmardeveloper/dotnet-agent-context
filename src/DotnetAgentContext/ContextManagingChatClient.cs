@@ -37,7 +37,7 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     public override async Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        (var history, options) = Prepare(messages, options);
+        (var history, options) = await PrepareAsync(messages, options, cancellationToken).ConfigureAwait(false);
         var response = await base.GetResponseAsync(history, options, cancellationToken).ConfigureAwait(false);
         Learn(history, options, response.Usage);
         return response;
@@ -49,7 +49,7 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        (var history, options) = Prepare(messages, options);
+        (var history, options) = await PrepareAsync(messages, options, cancellationToken).ConfigureAwait(false);
         UsageDetails? usage = null;
         await foreach (var update in base.GetStreamingResponseAsync(history, options, cancellationToken).ConfigureAwait(false))
         {
@@ -68,15 +68,16 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         Learn(history, options, usage);
     }
 
-    private (IReadOnlyList<ChatMessage> History, ChatOptions? Options) Prepare(
-        IEnumerable<ChatMessage> messages, ChatOptions? chatOptions)
+    private async Task<(IReadOnlyList<ChatMessage> History, ChatOptions? Options)> PrepareAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? chatOptions, CancellationToken cancellationToken)
     {
         chatOptions = WithContextTools(chatOptions);
         var compaction = compressor.Compact(Materialize(messages), chatOptions);
         if (conversationCompressor is not null)
         {
             // Tool results first: they are usually the biggest items and the cheapest to read back.
-            var conversation = conversationCompressor.Compact(compaction.Messages, chatOptions);
+            var conversation = await conversationCompressor
+                .CompactAsync(compaction.Messages, chatOptions, cancellationToken).ConfigureAwait(false);
             compaction = new Compaction(conversation.Messages, compaction.TokensBefore, conversation.TokensAfter,
                 compaction.NewlyCompressed + conversation.NewlyCompressed, compaction.Reused + conversation.Reused);
         }

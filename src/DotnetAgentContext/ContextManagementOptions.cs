@@ -43,6 +43,27 @@ public sealed class ContextManagementOptions
     /// </summary>
     public int MessageBlockCharacters { get; set; } = 16_000;
 
+    /// <summary>
+    /// With <see cref="CompressOldMessages"/>, the model that summarizes each block of old messages. Its summary keeps
+    /// names, numbers, dates and decisions word for word, so the model answering can use it without searching. Each
+    /// block is summarized once, and the summary is reused on every later request. Without one, a block is replaced
+    /// by a short stub and the model has to search for what it needs. Default null.
+    /// </summary>
+    /// <remarks>A small, cheap model is usually enough. It may be the same client the agent uses.</remarks>
+    public IChatClient? MessageSummarizer { get; set; }
+
+    /// <summary>
+    /// Options for <see cref="MessageSummarizer"/> calls, such as the model id or the output limit. They are copied
+    /// for each call. The instructions are always the library's summary rules and no tools are sent. Default null.
+    /// </summary>
+    public ChatOptions? MessageSummarizerOptions { get; set; }
+
+    /// <summary>
+    /// How many blocks <see cref="MessageSummarizer"/> may summarize at the same time, when a long history arrives at
+    /// once. Default 4.
+    /// </summary>
+    public int MaxParallelSummaries { get; set; } = 4;
+
     /// <summary>How tokens are counted. By default a character estimate that corrects itself with real usage.</summary>
     public ITokenCounter TokenCounter { get; set; } = new EstimatingTokenCounter();
 
@@ -77,6 +98,7 @@ public sealed class ContextManagementOptions
         ArgumentOutOfRangeException.ThrowIfNegative(MinToolResultTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(KeepRecentMessages);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MessageBlockCharacters);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxParallelSummaries);
         ArgumentNullException.ThrowIfNull(TokenCounter);
         ArgumentNullException.ThrowIfNull(Store);
         ArgumentNullException.ThrowIfNull(Metrics);

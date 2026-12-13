@@ -24,10 +24,10 @@ internal static class ContextTools
             RestoreName,
             "Returns the full text of something compressed earlier to save context: a tool result, a tool call's arguments or a block of old messages."),
         AIFunctionFactory.Create(
-            ([Description("Text to look for. Not case sensitive. If the exact text is not found, lines with all its words are returned. Leave it empty to list everything compressed.")] string query) =>
+            ([Description("Words to look for, such as a name, a thing or a short phrase. Not case sensitive. The lines with the most of them come first, and a line with the exact text before all others. Leave it empty to list everything compressed.")] string query) =>
                 Search(options, query),
             SearchName,
-            "Searches the full text of everything compressed earlier (tool results, tool call arguments, old messages) and returns the matching lines with their ids."),
+            "Searches the full text of everything compressed earlier (tool results, tool call arguments, old messages) and returns the best matching lines, best first, with the id of what they belong to."),
     ];
 
     internal static string Restore(ContextManagementOptions options, string id)
@@ -57,68 +57,181 @@ internal static class ContextTools
             return builder.ToString();
         }
 
-        // The exact text first. If it is nowhere, lines that have every word of the query, in any order: a model
-        // searching an old conversation rarely remembers the exact wording.
-        var phrase = query.Trim();
-        var words = phrase.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var found = Find(results, line => IndexOfPhrase(line, phrase), builder);
-        if (found == 0 && words.Length > 1)
+        var hits = Rank(results, query.Trim());
+        if (hits.Count == 0)
         {
-            found = Find(results, line => IndexOfAllWords(line, words), builder);
+            return $"No compressed result contains \"{query}\".";
         }
 
-        return found == 0 ? $"No compressed result contains \"{query}\"." : builder.ToString();
+        foreach (var hit in hits.Take(MaxSearchHits))
+        {
+            builder.Append(CultureInfo.InvariantCulture, $"[{hit.Id}] line {hit.Line}: {Snippet(hit.Text, hit.MatchAt)}\n");
+        }
+
+        if (hits.Count > MaxSearchHits)
+        {
+            builder.Append("[More matches left out. Use a more specific query.]");
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>Lines shown in search results are cut to this length, around the match.</summary>
     public const int SnippetLength = 240;
 
-    // Writes one line per match and returns how many it wrote. match gives where the match starts, or -1.
-    private static int Find(IReadOnlyList<CompressedResult> results, Func<string, int> match, StringBuilder builder)
+    internal sealed record Hit(string Id, int Line, string Text, int MatchAt, double Score);
+
+    /// <summary>
+    /// Every line that has a word of the query, best first. Lines are scored with BM25, the ranking most search
+    /// engines start from: a word counts more when it is rare among all the lines, and a short line with the words
+    /// counts more than a long one. Words are compared after cutting common English endings, so "bikes" finds "bike".
+    /// A line with the exact text of the query comes before the rest. Ties keep the order the lines were stored in.
+    /// </summary>
+    internal static List<Hit> Rank(IReadOnlyList<CompressedResult> results, string query)
     {
-        var hits = 0;
+        var terms = Terms(query).Distinct().ToList();
+        if (terms.Count == 0)
+        {
+            terms = [.. Words(query).Select(Stem).Distinct()];
+        }
+
+        var lines = new List<(string Id, int Line, string Text, List<string> Terms)>();
         foreach (var result in results)
         {
-            var lines = result.Original.ReplaceLineEndings("\n").Split('\n');
-            for (var i = 0; i < lines.Length; i++)
+            var text = result.Original.ReplaceLineEndings("\n").Split('\n');
+            for (var i = 0; i < text.Length; i++)
             {
-                var at = match(lines[i]);
-                if (at < 0)
+                if (!string.IsNullOrWhiteSpace(text[i]))
                 {
-                    continue;
+                    lines.Add((result.Id, i + 1, text[i], [.. Words(text[i]).Select(Stem)]));
                 }
-
-                if (hits == MaxSearchHits)
-                {
-                    builder.Append("[More matches left out. Use a more specific query.]");
-                    return hits;
-                }
-
-                builder.Append(CultureInfo.InvariantCulture, $"[{result.Id}] line {i + 1}: {Snippet(lines[i], at)}\n");
-                hits++;
             }
         }
 
-        return hits;
+        if (lines.Count == 0 || terms.Count == 0)
+        {
+            return [];
+        }
+
+        var averageLength = Math.Max(1, lines.Average(line => (double)line.Terms.Count));
+        var idf = terms.ToDictionary(term => term, term =>
+        {
+            var having = lines.Count(line => line.Terms.Contains(term));
+            return Math.Log(1 + ((lines.Count - having + 0.5) / (having + 0.5)));
+        });
+
+        const double k1 = 1.2, b = 0.75;
+        var hits = new List<Hit>();
+        foreach (var line in lines)
+        {
+            var score = 0.0;
+            foreach (var term in terms)
+            {
+                var frequency = line.Terms.Count(t => t == term);
+                if (frequency > 0)
+                {
+                    score += idf[term] * frequency * (k1 + 1)
+                        / (frequency + (k1 * (1 - b + (b * line.Terms.Count / averageLength))));
+                }
+            }
+
+            if (score <= 0)
+            {
+                continue;
+            }
+
+            var exact = line.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+            hits.Add(new Hit(line.Id, line.Line, line.Text, exact >= 0 ? exact : FirstMatch(line.Text, terms),
+                exact >= 0 ? score + ExactBonus : score));
+        }
+
+        // OrderByDescending is stable, so equal scores stay in stored order.
+        return [.. hits.OrderByDescending(hit => hit.Score)];
     }
 
-    private static int IndexOfPhrase(string line, string phrase) => line.IndexOf(phrase, StringComparison.OrdinalIgnoreCase);
+    // Larger than any BM25 score a line can reach, so exact matches always come first.
+    private const double ExactBonus = 1_000;
 
-    private static int IndexOfAllWords(string line, string[] words)
+    // Where the first word of the line that matches a query term starts, for the snippet.
+    private static int FirstMatch(string line, List<string> terms)
     {
-        var first = -1;
-        foreach (var word in words)
+        foreach (var (start, length) in WordSpans(line))
         {
-            var at = line.IndexOf(word, StringComparison.OrdinalIgnoreCase);
-            if (at < 0)
+            if (terms.Contains(Stem(line.Substring(start, length))))
             {
-                return -1;
+                return start;
             }
-
-            first = first < 0 ? at : Math.Min(first, at);
         }
 
-        return first;
+        return 0;
+    }
+
+    // Words too common to tell lines apart. Left out of the query, unless the query has nothing else.
+    private static readonly HashSet<string> CommonWords =
+    [
+        "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "for", "with", "by", "from", "is", "are", "was",
+        "were", "be", "it", "that", "this", "my", "i", "me", "you", "your", "we", "did", "do", "does", "what", "when",
+        "where", "which", "who", "how",
+    ];
+
+    private static IEnumerable<string> Terms(string text) =>
+        Words(text).Where(word => !CommonWords.Contains(word)).Select(Stem);
+
+    private static IEnumerable<string> Words(string text) =>
+        WordSpans(text).Select(span => text.Substring(span.Start, span.Length).ToLowerInvariant());
+
+    private static IEnumerable<(int Start, int Length)> WordSpans(string text)
+    {
+        var start = -1;
+        for (var i = 0; i <= text.Length; i++)
+        {
+            var inWord = i < text.Length && char.IsLetterOrDigit(text[i]);
+            if (inWord && start < 0)
+            {
+                start = i;
+            }
+            else if (!inWord && start >= 0)
+            {
+                yield return (start, i - start);
+                start = -1;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Cuts common English endings, so the forms of a word meet: bikes and bike, stories and story, painted and paint.
+    /// Light on purpose: it only has to treat the query and the text the same way.
+    /// </summary>
+    internal static string Stem(string word)
+    {
+        word = word.ToLowerInvariant();
+        if (word.Length > 4 && word.EndsWith("ies", StringComparison.Ordinal))
+        {
+            return word[..^3] + "y";
+        }
+
+        if (word.Length > 5 && word.EndsWith("ing", StringComparison.Ordinal))
+        {
+            return word[..^3];
+        }
+
+        if (word.Length > 4 && word.EndsWith("ed", StringComparison.Ordinal))
+        {
+            return word[..^2];
+        }
+
+        if (word.Length > 4 && (word.EndsWith("sses", StringComparison.Ordinal) || word.EndsWith("ches", StringComparison.Ordinal)
+            || word.EndsWith("shes", StringComparison.Ordinal) || word.EndsWith("xes", StringComparison.Ordinal)))
+        {
+            return word[..^2];
+        }
+
+        if (word.Length > 3 && word[^1] == 's' && word[^2] is not ('s' or 'u' or 'i'))
+        {
+            return word[..^1];
+        }
+
+        return word;
     }
 
     // Long lines, such as a paragraph of an old message, are cut around the match so the match is always shown.

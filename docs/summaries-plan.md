@@ -1,0 +1,98 @@
+# Plan: summaries written by the model (LongMemEval, second round)
+
+Written before any code or run for it. The predictions and the target stay as they were written, so the results can
+be compared with them.
+
+## Where we are
+
+The first LongMemEval run (docs/memory-plan.md) kept 21 of the 32 questions the whole history got right: 66%.
+billion-context, the project this one is measured against, reports 79.2% against 83.2% for the whole history on all
+500 questions, so 95% kept, at 30.5k tokens per request against 106k.
+
+## What billion-context does that this library did not
+
+Read from its code and its paper (github.com/ranxianglei/billion-context, v0.1.202):
+
+1. **The model writes the summaries.** When the context grows, the model is asked to summarize ranges of old messages
+   while it can still read them, with strict rules: keep exact values, names, dates and decisions word for word, keep
+   what the user asked for, drop filler. A summary is about 1/8 of what it replaces. Each range is summarized once and
+   never again. This library replaced each block with a stub ("N earlier messages compressed") and counted on the model
+   to search. Their paper says models of this size rarely search on their own. In our run the model did not search on
+   13 of 50 questions, and got 11 of them wrong.
+2. **More room.** Their requests are 29% of the whole history (30.5k of 106k). Ours were 10% (16k of 166k).
+3. **A better search.** BM25 ranking with stemming plus fuzzy matching, results ordered by score. Ours returns lines
+   that hold the exact words, in the order they were stored. Their paper suggests search helped little on LongMemEval:
+   the summaries did the work.
+
+What they do not have: embeddings or a reranker. Those were in the arms they compared against, not in their system.
+
+## What changes
+
+1. **`ContextManagementOptions.MessageSummarizer`**, an `IChatClient`. When it is set, each block of old messages is
+   summarized by that model, with rules in our own words that follow billion-context's: keep word for word every
+   name, number, amount, date, place, decision and preference, and the dates of the chat sessions. About 1/8 of the
+   original. The summary is made once per block and kept in the store, so the next requests reuse it word for word
+   and the prompt cache keeps working, as before. The full text stays in the store for `context_restore`. Blocks that
+   need a summary are summarized in parallel (4 at a time by default), because a long history arriving at once needs
+   many. If the summarizer fails, the block gets the old stub, so the chat never breaks because of it.
+2. **Search ranked by BM25**, by message, with light stemming (plural and verb endings) so "bikes" finds "bike". Each
+   hit shows the id of its block, whose summary in the context carries the session dates.
+3. **The same room as billion-context:** a limit of 48,000 tokens, 29% of the mean real size of our histories
+   (166,500), the share they used.
+
+## The target, written now
+
+On the same questions, with the same model:
+
+- `context` keeps **at least 90%** of what `none` gets right, with requests at most 30% of `none`'s size. 95% is
+  billion-context's figure and the aim, but they measured with another model and their own run with a different model
+  kept 88%, so 90% is the bar for "as good as billion-context" and 95% for "matches it".
+- `context` costs, summaries included, **at most half** of `none`.
+
+## The pilot (before any big run)
+
+- **5 questions** of the 50 already run, picked by `MemoryBench select` over those 50 with the same seed, each type in
+  its share. No hand picking.
+- Variants: `context` (new) and `truncate` with the new limit of 48,000. `none` is not run again: its answers on
+  these questions from the first run are used.
+- What it is for: the real cost per question, summaries included, and whether the summaries keep the facts the
+  questions ask about (read by hand, question by question). 5 questions say nothing about accuracy.
+- Cost worked out before running (Claude Haiku 5.5: input $0.10, output $0.50 per million tokens): summarizing about
+  120,000 tokens per question costs about $0.012 of input and $0.008 of output (1/8 written out), then the answer
+  about $0.005 to $0.01. About $0.03 per question, **about $0.15 for the pilot** with truncate and grading. The user
+  approved up to $0.20. The program checks the budget before each answer, so it is given $0.17: one answer started
+  just under it still ends below $0.20.
+
+## Checks before the pilot, with no API call
+
+- Unit tests for the summarizer path: summaries reused word for word, the stub when the summarizer fails, parallel
+  blocks in order.
+- `MemoryBench prefix` with a fake summarizer: the second request must start like the first on all 50 questions.
+- `MemoryBench estimate` with a fake summarizer that returns 1/8 of each block: the first request must stay under
+  48,000.
+
+### What the checks found (before the pilot)
+
+- 78 of 78 tests pass, the old ones and the new ones (summaries, failures, parallel blocks, ranking, endings).
+- `estimate` on the 50 questions, with the limit of 48,000: the first request with summaries averages 34,100
+  estimated tokens, about 46,000 real with the ratio measured in the first run. 28% of `none`.
+- `prefix --variant summary`: 50 of 50 questions start their second request like the first.
+- The pilot picked by `select --within`: b6019101, a9f6b44c, ceb54acb, 95bcc1c8, 0bc8ad92 (one each of
+  knowledge-update, multi-session, single-session-assistant, single-session-user, temporal-reasoning).
+- **One thing changed.** In the first run, `none` answered each question first and taught the shared estimate the
+  real size of the whole history. The pilot does not run `none`, so the first answer of `truncate` would have been
+  sized with the untaught estimate, about 1.35 times over the limit. `run --learn-from` now gives the estimate the
+  sizes `none` measured in the first run, question by question, at no cost.
+
+## Predictions
+
+- The summaries are where the accuracy comes back. On the pilot, the facts the questions need are in the summaries in
+  at least 4 of 5 questions.
+- The summaries cost more than the answers: about two thirds of the cost of `context`.
+- Multi-session questions (counting or adding things across sessions) stay the weakest: a count needs every mention,
+  and one summary that drops one breaks the answer.
+
+## After the pilot
+
+The real cost per question goes to the user, with the cost of 200 and of 500 questions. Nothing bigger runs without
+their approval.

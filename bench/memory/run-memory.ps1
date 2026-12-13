@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Runs the LongMemEval measurement described in docs/memory-plan.md.
+Runs the LongMemEval measurement described in docs/memory-plan.md and docs/summaries-plan.md.
 
 .DESCRIPTION
 Builds samples/MemoryBench and runs it over the selected questions. This calls the Anthropic API and costs money.
@@ -12,7 +12,7 @@ param(
     [Parameter(Mandatory)] [string] $Data,
     [string] $Ids = (Join-Path $PSScriptRoot 'questions.txt'),
     [Parameter(Mandatory)] [string] $Out,
-    [string] $Variants = 'none,truncate,context',
+    [string] $Variants = 'none,truncate,context,summary',
     [string] $Model = 'claude-haiku-5-5',
     [int] $MaxContextTokens = 20000,
     [Parameter(Mandatory)] [double] $InputPerMTok,
@@ -20,7 +20,8 @@ param(
     [Parameter(Mandatory)] [double] $CacheWritePerMTok,
     [Parameter(Mandatory)] [double] $OutputPerMTok,
     [Parameter(Mandatory)] [double] $BudgetUsd,
-    [string] $KeyFile = 'C:\kit-secrets\api-key.txt'
+    [string] $LearnFrom = '',
+    [string] $KeyFile ='C:\kit-secrets\api-key.txt'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,8 @@ $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim()
 
 $project = Join-Path $PSScriptRoot '..\..\samples\MemoryBench\MemoryBench.csproj'
 $inv = [Globalization.CultureInfo]::InvariantCulture
+$learn = if ($LearnFrom) { @('--learn-from', $LearnFrom) } else { @() }
 dotnet run --project $project -c Release -- run --data $Data --ids $Ids --out $Out --variants $Variants `
     --model $Model --max-context $MaxContextTokens --budget $BudgetUsd.ToString($inv) `
     --input-per-mtok $InputPerMTok.ToString($inv) --cache-read-per-mtok $CacheReadPerMTok.ToString($inv) `
-    --cache-write-per-mtok $CacheWritePerMTok.ToString($inv) --output-per-mtok $OutputPerMTok.ToString($inv)
+    --cache-write-per-mtok $CacheWritePerMTok.ToString($inv) --output-per-mtok $OutputPerMTok.ToString($inv) @learn
