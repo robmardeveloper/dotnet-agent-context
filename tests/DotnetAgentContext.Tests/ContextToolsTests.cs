@@ -39,6 +39,27 @@ public class ContextToolsTests
     }
 
     [Fact]
+    public void Search_WordsInAnotherOrder_FindsTheLineWhenTheExactTextIsNowhere()
+    {
+        Assert.Equal(
+            "[ctx-00000001] line 2: OrdersTests.Cancel failed: expected 2, got 3\n",
+            ContextTools.Search(WithOneResult(), "failed cancel"));
+    }
+
+    [Fact]
+    public void Search_LongLine_ShowsThePartAroundTheMatch()
+    {
+        var options = new ContextManagementOptions();
+        var paragraph = new string('a', 1_000) + " the blue bicycle " + new string('b', 1_000);
+        options.Store.Save(new CompressedResult("ctx-00000002", "conversation", paragraph, "[ctx-00000002] ..."));
+
+        var answer = ContextTools.Search(options, "blue bicycle");
+
+        Assert.Contains("the blue bicycle", answer, StringComparison.Ordinal);
+        Assert.True(answer.Length < ContextTools.SnippetLength + 40);
+    }
+
+    [Fact]
     public void Search_EmptyQuery_ListsEveryResult()
     {
         Assert.Equal("[ctx-00000001] Compressed result of run_tests: 3 lines\n", ContextTools.Search(WithOneResult(), ""));

@@ -22,7 +22,10 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         this.options = options ?? new ContextManagementOptions();
         this.options.Validate();
         compressor = new ToolResultCompressor(this.options);
+        conversationCompressor = this.options.CompressOldMessages ? new ConversationCompressor(this.options) : null;
     }
+
+    private readonly ConversationCompressor? conversationCompressor;
 
     /// <summary>The counter in use, already corrected by the responses seen so far.</summary>
     public ITokenCounter TokenCounter => options.TokenCounter;
@@ -70,6 +73,14 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     {
         chatOptions = WithContextTools(chatOptions);
         var compaction = compressor.Compact(Materialize(messages), chatOptions);
+        if (conversationCompressor is not null)
+        {
+            // Tool results first: they are usually the biggest items and the cheapest to read back.
+            var conversation = conversationCompressor.Compact(compaction.Messages, chatOptions);
+            compaction = new Compaction(conversation.Messages, compaction.TokensBefore, conversation.TokensAfter,
+                compaction.NewlyCompressed + conversation.NewlyCompressed, compaction.Reused + conversation.Reused);
+        }
+
         this.options.Metrics.Compacted(compaction);
         return (compaction.Messages, chatOptions);
     }

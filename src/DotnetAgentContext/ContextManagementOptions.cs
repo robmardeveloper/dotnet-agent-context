@@ -26,6 +26,23 @@ public sealed class ContextManagementOptions
     /// </summary>
     public int MinToolResultTokens { get; set; } = 500;
 
+    /// <summary>
+    /// Also compresses old conversation messages, not only tool results: blocks of old user and assistant messages are
+    /// replaced with one short message each, and the model can search them or ask for them back. For long chats, where
+    /// the history is mostly conversation. Default false.
+    /// </summary>
+    public bool CompressOldMessages { get; set; }
+
+    /// <summary>With <see cref="CompressOldMessages"/>, the most recent messages are never compressed. Default 20.</summary>
+    public int KeepRecentMessages { get; set; } = 20;
+
+    /// <summary>
+    /// With <see cref="CompressOldMessages"/>, old messages are compressed in blocks of about this many characters.
+    /// Bigger blocks mean fewer summaries in the context but more text to read back when the model restores one.
+    /// Default 16,000 characters, about 4,000 tokens of English.
+    /// </summary>
+    public int MessageBlockCharacters { get; set; } = 16_000;
+
     /// <summary>How tokens are counted. By default a character estimate that corrects itself with real usage.</summary>
     public ITokenCounter TokenCounter { get; set; } = new EstimatingTokenCounter();
 
@@ -58,6 +75,8 @@ public sealed class ContextManagementOptions
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(CompressInBlocksOf, MaxContextTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(KeepRecentToolResults);
         ArgumentOutOfRangeException.ThrowIfNegative(MinToolResultTokens);
+        ArgumentOutOfRangeException.ThrowIfNegative(KeepRecentMessages);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MessageBlockCharacters);
         ArgumentNullException.ThrowIfNull(TokenCounter);
         ArgumentNullException.ThrowIfNull(Store);
         ArgumentNullException.ThrowIfNull(Metrics);
