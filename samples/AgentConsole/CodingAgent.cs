@@ -43,6 +43,9 @@ internal sealed record RunResult(
     int Restores,
     int Searches,
     int Truncations,
+    int TestRuns,
+    int RepeatedTestRuns,
+    int RepeatedReads,
     double Seconds,
     IReadOnlyList<CallShape> Calls,
     IReadOnlyList<string> LargestRequest);
@@ -92,7 +95,8 @@ internal static class CodingAgent
 
         var options = baseOptions?.Clone() ?? new ChatOptions();
         options.Instructions = Instructions;
-        options.Tools = [.. new CodingTools(workspace).All()];
+        var tools = new CodingTools(workspace);
+        options.Tools = [.. tools.All()];
 
         using var agent = builder.Build();
         ChatResponse? response = null;
@@ -124,6 +128,9 @@ internal static class CodingAgent
             calls.Count(c => c.Name == "context_restore"),
             calls.Count(c => c.Name == "context_search"),
             truncating?.Truncations ?? 0,
+            tools.TestRuns,
+            tools.RepeatedTestRuns,
+            tools.RepeatedReads,
             Math.Round(stopwatch.Elapsed.TotalSeconds, 1),
             tally.Shapes,
             tally.LargestRequest);

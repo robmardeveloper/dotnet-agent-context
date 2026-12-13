@@ -83,7 +83,8 @@ $rows = @()
                 InputTokens = $r.inputTokens; CachedInputTokens = $r.cachedInputTokens
                 CacheWriteTokens = $r.cacheWriteTokens; OutputTokens = $r.outputTokens
                 LargestInput = $r.largestInput; Compressions = $r.compressions; Restores = $r.restores
-                Searches = $r.searches; Truncations = $r.truncations; Seconds = [Math]::Round($r.seconds, 1); CostUsd = [Math]::Round($cost, 4)
+                Searches = $r.searches; Truncations = $r.truncations
+                TestRuns = $r.testRuns; RepeatedTestRuns = $r.repeatedTestRuns; RepeatedReads = $r.repeatedReads; Seconds = [Math]::Round($r.seconds, 1); CostUsd = [Math]::Round($cost, 4)
                 Workspace = $workspace
             }
             $rows | Export-Csv $Out -NoTypeInformation -Encoding UTF8

@@ -20,6 +20,19 @@ internal sealed class CodingTools(string workspace)
 
     private readonly string root = Path.GetFullPath(workspace);
 
+    // The files read and not changed since, and whether anything changed since the last test run.
+    // They tell apart fetching something again because it was lost from fetching it because it changed.
+    private readonly HashSet<string> unchangedReads = new(StringComparer.OrdinalIgnoreCase);
+    private bool changedSinceTests = true;
+
+    /// <summary>Reads of a file the agent had already read and has not changed since.</summary>
+    public int RepeatedReads { get; private set; }
+
+    /// <summary>Test runs with no change to any file since the previous run.</summary>
+    public int RepeatedTestRuns { get; private set; }
+
+    public int TestRuns { get; private set; }
+
     public IReadOnlyList<AITool> All() =>
     [
         AIFunctionFactory.Create(ListFiles, "list_files", "Lists every file in the solution, one relative path per line."),
@@ -39,6 +52,11 @@ internal sealed class CodingTools(string workspace)
         if (!File.Exists(full))
         {
             return $"There is no file at {path}.";
+        }
+
+        if (!unchangedReads.Add(full))
+        {
+            RepeatedReads++;
         }
 
         var lines = File.ReadAllLines(full);
@@ -94,6 +112,7 @@ internal sealed class CodingTools(string workspace)
         var (replacement, _) = Normalize(newText);
         var updated = text.Replace(find, replacement, StringComparison.Ordinal);
         File.WriteAllText(full, wasCrLf ? updated.Replace("\n", "\r\n", StringComparison.Ordinal) : updated);
+        Changed(full);
         return $"Replaced in {path}.";
     }
 
@@ -104,11 +123,19 @@ internal sealed class CodingTools(string workspace)
         var full = Resolve(path);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         File.WriteAllText(full, content);
+        Changed(full);
         return $"Wrote {path}.";
     }
 
     public async Task<string> RunTests(CancellationToken cancellationToken)
     {
+        TestRuns++;
+        if (!changedSinceTests)
+        {
+            RepeatedTestRuns++;
+        }
+
+        changedSinceTests = false;
         var start = new ProcessStartInfo("dotnet", "test")
         {
             WorkingDirectory = root,
@@ -135,6 +162,12 @@ internal sealed class CodingTools(string workspace)
 
         var log = $"Exit code {process.ExitCode}.\n{await output.ConfigureAwait(false)}{await errors.ConfigureAwait(false)}";
         return Cut(log, MaxTestOutput);
+    }
+
+    private void Changed(string full)
+    {
+        unchangedReads.Remove(full);
+        changedSinceTests = true;
     }
 
     internal static string Cut(string text, int length)
