@@ -121,3 +121,53 @@ is compressed and that call does not read the cache. It shows in the cost of que
 - The grader is the same model that answers.
 - The keyword search is simple: it finds words, not meanings. billion-context and most memory systems use
   embeddings. This measures what the library does today.
+
+## Results (run on 13 December 2026)
+
+Written after the run. Everything above was left as it was before it. 50 questions, every variant answered all of
+them, no API errors. The run cost $1.06, and the checks before it about $0.09, so $1.15 of the $1.50 cap.
+
+| Variant | Correct | Cost for 50 | Largest request (mean) | Model calls |
+|---|---|---|---|---|
+| none | 32 (64%) | $0.836 | 166,500 tokens | 50 |
+| truncate | 10 (20%) | $0.099 | 19,200 tokens | 50 |
+| context | 21 (42%) | $0.122 | 16,000 tokens | 95 |
+
+By type (correct out of the questions of that type):
+
+| Type | none | truncate | context |
+|---|---|---|---|
+| knowledge-update | 5/7 | 1/7 | 4/7 |
+| multi-session | 9/12 | 2/12 | 1/12 |
+| single-session-assistant | 3/5 | 1/5 | 4/5 |
+| single-session-preference | 1/3 | 2/3 | 1/3 |
+| single-session-user | 6/6 | 0/6 | 3/6 |
+| temporal-reasoning | 5/13 | 1/13 | 4/13 |
+| never said (abstention) | 3/4 | 3/4 | 4/4 |
+
+Against the predictions and the criteria:
+
+- **`none` did better than predicted:** 64%, not around 50%.
+- **`truncate` was as predicted:** 20%.
+- **`context` was inside the predicted range:** 42% (35% to 50%).
+- **Both success criteria are met.**
+  - `context` beats `truncate` by 22 points. On 14 questions only `context` was right, on 3 only `truncate`.
+  - `context` costs $0.122, a seventh of `none`, against a target of at most half.
+- **Dates were predicted as the weak point. They were not:** 4 of 13 with `context` and 5 of 13 with `none`.
+- **The weak point was facts spread over several sessions: 1 of 12.** These questions ask for a count or a total
+  ("how many bikes did I service"). The model searched, found one mention, and answered with it without looking
+  for the others.
+
+What decided most of the gap with `none`:
+
+- **The model did not always search.** On 13 of the 50 questions it answered without one search, although its
+  instructions told it to always search first. 11 of those 13 were wrong, most of them "I do not know".
+- **When it searched, it was right on 19 of 37 (51%).**
+
+Two ways to close the gap, not measured here: making the first call require a tool (the API's `tool_choice`), and
+telling the model to look for every mention when the question asks for a count or a total.
+
+Per question, `context` made 1.9 calls on average and read 605,000 tokens from the cache against 886,000 written.
+Every first call writes the cache, and the later calls read it.
+
+The rows are in `bench/results/memory-20261213.jsonl` (not committed, like the other results).
