@@ -122,3 +122,30 @@ The budget of $0.17 stopped the run after 4 questions with summaries (the fifth,
   "cost no more than half of `none`" target cannot be met by measuring one question per conversation.
 - **Cache.** In a9f6b44c the second request read 36,588 tokens from the cache: the summaries stayed word for word.
 - `truncate` at 48,000 tokens got 0 of 5. Keeping only the latest sessions does not answer questions about old ones.
+
+## The 50 questions (2026-12-14)
+
+With the user's approval, `summary` ran on the other 46 questions of the first run (45 new ones and the one the
+pilot's budget stopped). Cost $1.69, no errors. Together with the pilot, all 50 questions have a `summary` answer, and
+`none` and `context` come from the first run.
+
+| | `none` | `context` | `summary` |
+|---|---|---|---|
+| Right answers out of 50 | 32 | 21 | **37** |
+| Share of `none`'s right answers | 100% | 66% | **116%** |
+| Request size, share of `none` | 100% | | 23% (largest 44,251 tokens) |
+| Cost per question | $0.017 | | $0.037 ($0.032 of it writing summaries) |
+
+- Both right on 27 questions. `summary` right and `none` wrong on 10. `none` right and `summary` wrong on 5
+  (60036106, 5025383b, 1a8a66a6, 1c0ddc50, gpt4_98f46fc6).
+- By type (questions, `none` right, `summary` right): knowledge-update 7/5/6, multi-session 12/9/8,
+  single-session-assistant 5/3/5, single-session-preference 3/1/1, single-session-user 6/6/6,
+  temporal-reasoning 13/5/7, abstention 4/3/4.
+- Accuracy target met: `summary` keeps more than 95% of `none`'s right answers. With 50 questions the margin is wide
+  (10 wins against 5 losses could still be chance), so the honest reading is "at least as good as the whole history",
+  not "better".
+- `summary` beating `none` fits a known effect: the answering model finds a fact more easily in 40,000 short lines
+  than in 166,000 tokens of chat. billion-context did not see it with their models.
+- The model searched 18 times in 50 questions and never restored a block.
+- Cost target missed on this benchmark, for the reason given after the pilot: every question pays for all its
+  summaries at once.
