@@ -31,7 +31,9 @@ answer is to say so.
 ## What runs
 
 - **50 questions**, picked by `MemoryBench select` with seed `dotnet-agent-context`: each type in the same share as
-  in the whole dataset, and inside each type by a hash of the seed and the id, so nobody picks them by hand.
+  in the whole dataset, and inside each type by a hash of the seed and the id, so nobody picks them by hand. The
+  questions about something never said are a group of their own, so they keep their share too: 4 of the 50 (a first
+  selection without that rule got only 1).
 - **Three variants**, the same as before:
   - `none`: the whole history in one call, about 115,000 tokens. The ceiling: the model sees everything.
   - `truncate`: the newest messages that fit in 20,000 tokens, in one call. The plain baseline.
@@ -52,14 +54,45 @@ Prices of Claude Haiku 5.5 per million tokens: input $0.10, cache read $0.01, ca
 
 | Variant | Calls per question | Input per question | Cost for 50 |
 |---|---|---|---|
-| none | 1 | about 115,000 tokens | about $0.58 |
+| none | 1 | about 115,000 tokens (167,000 measured) | about $0.58 ($0.84 with the measured size) |
 | truncate | 1 | about 20,000 tokens | about $0.10 |
 | context | 1 to 9 | 15,000 on the first call, then mostly cache reads plus what the tools return | about $0.15 to $0.40 |
 | grading | 150 | about 600 tokens | about $0.01 |
-| **Total** | | | **about $0.85 to $1.10** |
+| **Total** | | | **about $0.85 to $1.10** (about $1.10 to $1.30 with the measured size) |
 
 The run is capped at **$1.50**: the program stops starting new questions when it gets there. It answers question
 by question with every variant in turn, so if it stops early, all variants still have the same questions.
+
+Measured after the download, for the 50 questions: about 125,000 tokens of history per question with the
+library's estimate, and about 167,000 real tokens (the estimate of 4 characters per token is 1.34 times short for
+this text). With the real figure, `none` costs about $0.84 for 50 questions instead of $0.58, and the whole run about
+$1.10 to $1.30. Still under the cap.
+
+## Checks before the run, and what they changed
+
+Three small runs on one or two questions (about $0.09 in all, measured), and two checks with no API call, before
+spending the budget. Each one found something that would have made the result wrong:
+
+1. **The model did not search.** With a softer instruction ("when the answer is not in what you can see, use
+   context_search") the model answered "I do not know" without one search. The instruction now says to search
+   before answering, and to say "I do not know" only after searching. After the change it searched on every
+   question tried.
+2. **The variants did not get the same room.** The token estimate learns the real count from each response, but
+   every question started with a new, unlearned one. So truncation sent about 26,800 real tokens for a 20,000 limit,
+   and the library compressed again on its second call. Now one estimate is shared for the whole run by truncation
+   and the library, and the `none` variant, which sends the whole history, teaches it too. On the third check
+   truncation sent 19,900 and 20,400 real tokens.
+3. **The library lost the prompt cache.** Found by capturing the HTTP requests: on the second call one more block
+   was compressed, in the middle of the history, so the provider could not reuse the cached start. The cause was
+   point 2: the estimate corrected itself after the first response and the history was suddenly over the limit.
+   With the shared estimate the second call read 15,000 tokens from the cache. `MemoryBench prefix` checks, with a
+   scripted model and no API call, that the second request starts exactly like the first: 50 of 50 questions do.
+4. **The library compresses down to 90% of the limit**, not 80% as at first, so it sends about as much as
+   truncation, which fills the limit. Otherwise it would be compared with less room.
+
+One thing found and left as it is, because it is how the library works today: a `context_restore` brings back a
+whole block, about 5,000 tokens, more than the 10% margin. The history goes over the limit again, one more block
+is compressed and that call does not read the cache. It shows in the cost of questions with restores.
 
 ## Predictions
 

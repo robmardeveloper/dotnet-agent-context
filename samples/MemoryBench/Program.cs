@@ -15,6 +15,11 @@ using MemoryBench;
 //   MemoryBench run      --data <file> --ids <ids.txt> --out <results.jsonl> --budget <usd>
 //                        --input-per-mtok <usd> --cache-read-per-mtok <usd> --cache-write-per-mtok <usd> --output-per-mtok <usd>
 //                        [--variants none,truncate,context] [--max-context 20000] [--model claude-haiku-5-5]
+//   MemoryBench prefix   --data <file> --ids <ids.txt>                  (no API call)
+//   MemoryBench capture  --data <file> --ids <ids.txt> --out <folder> [--forward yes]
+//
+// prefix checks that the library's second request starts like the first, so the prompt cache works. capture writes
+// the HTTP bodies of the first selected question, answered offline, or by the API with --forward yes.
 //
 // run reads the API key from the ANTHROPIC_API_KEY environment variable. It skips what the output file already has,
 // so a stopped run carries on without paying twice.
@@ -35,7 +40,8 @@ switch (args[0])
         var all = new List<(string, string)>();
         await foreach (var question in LongMemEval.ReadAsync(data))
         {
-            all.Add((question.Id, question.Type));
+            // Abstention questions are a group of their own, so the sample keeps their share too.
+            all.Add((question.Id, question.IsAbstention ? question.Type + " (abstention)" : question.Type));
         }
 
         var ids = LongMemEval.Select(all, int.Parse(arguments.Required("count"), CultureInfo.InvariantCulture), arguments.Required("seed"));
@@ -75,6 +81,66 @@ switch (args[0])
         return 0;
     }
 
+    case "prefix":
+    {
+        // Does the second call start exactly like the first, so the provider's prompt cache can be read? A scripted
+        // model searches once and then answers. No API call.
+        var stable = 0;
+        var count = 0;
+        await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
+        {
+            var context = Bench.ContextOptions(maxContext);
+            var recorder = new SearchOnceRecorder();
+            using var client = new ChatClientBuilder(recorder)
+                .UseFunctionInvocation(configure: invoker => invoker.AdditionalTools = [.. context.Tools])
+                .UseContextManagement(context)
+                .Build();
+            await client.GetResponseAsync(question.ToMessages(), new ChatOptions { Instructions = Bench.Instructions });
+
+            var first = recorder.Calls[0];
+            var second = recorder.Calls[1];
+            var same = first.Count <= second.Count && first.Zip(second).All(pair => Same(pair.First, pair.Second));
+            var firstDifference = first.Zip(second).TakeWhile(pair => Same(pair.First, pair.Second)).Count();
+            stable += same ? 1 : 0;
+            count++;
+            Console.WriteLine($"{question.Id}: first call {first.Count} messages, second {second.Count}, "
+                + (same ? "same start" : $"differs at message {firstDifference}"));
+        }
+
+        Console.WriteLine($"{stable} of {count} questions keep the start of the conversation between calls.");
+        return stable == count ? 0 : 1;
+    }
+
+    case "capture":
+    {
+        // The HTTP bodies the Anthropic client would send for one question, answered by a canned reply. No API call.
+        // With --forward yes the requests really go to the API (the key comes from ANTHROPIC_API_KEY) and cost money.
+        var forward = arguments.Optional("forward") == "yes";
+        var handler = new CaptureHandler(forward);
+        var client = forward
+            ? new AnthropicClient { HttpClient = new HttpClient(handler) }
+            : new AnthropicClient { ApiKey = "not-a-key", HttpClient = new HttpClient(handler) };
+        using var model = client.AsIChatClient("claude-haiku-5-5", Bench.MaxOutputTokens);
+        await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
+        {
+            await Bench.AnswerOnlyAsync(model, "claude-haiku-5-5", question, maxContext);
+            break;
+        }
+
+        var outFolder = arguments.Required("out");
+        for (var i = 0; i < handler.Bodies.Count; i++)
+        {
+            File.WriteAllText(Path.Combine(outFolder, $"request-{i + 1}.json"), handler.Bodies[i]);
+            if (i < handler.Responses.Count)
+            {
+                File.WriteAllText(Path.Combine(outFolder, $"response-{i + 1}.json"), handler.Responses[i]);
+            }
+        }
+
+        Console.WriteLine($"{handler.Bodies.Count} requests written to {outFolder}.");
+        return 0;
+    }
+
     case "run":
         return await Bench.RunAsync(arguments, data, maxContext);
 
@@ -85,6 +151,9 @@ switch (args[0])
 
 static HashSet<string> ReadIds(Arguments arguments) =>
     [.. File.ReadAllLines(arguments.Required("ids")).Where(line => line.Length > 0)];
+
+static bool Same(ChatMessage a, ChatMessage b) =>
+    a.Role == b.Role && JsonSerializer.Serialize(a.Contents) == JsonSerializer.Serialize(b.Contents);
 
 namespace MemoryBench
 {
@@ -115,7 +184,8 @@ namespace MemoryBench
         int Restores,
         double CostUsd,
         double JudgeCostUsd,
-        double Seconds);
+        double Seconds,
+        double EstimateCorrection);
 
     internal static class Bench
     {
@@ -126,21 +196,26 @@ namespace MemoryBench
             """;
 
         // Told only to the variant that has the tools, as anyone using the library would tell their agent.
+        // A softer version ("when the answer is not in what you can see, use context_search") was tried on one
+        // question before the run: the model never searched and answered that it did not know. See the plan.
         public const string ContextInstructions = """
-            Older parts of the conversation are compressed to save space. When the answer is not in what you can see,
-            use context_search to look for it, with a keyword or a short phrase, and context_restore to read a
-            compressed block in full.
+            Most of the earlier sessions are compressed to save space: each [ctx-...] message stands for many messages
+            you cannot see. Before you answer, always look for the answer in them with context_search, using a keyword
+            or a short phrase, and try other words if nothing comes up. Use context_restore to read a block in full
+            when you need the details or the date of a session. Only say that you do not know after searching.
             """;
 
         public const int MaxOutputTokens = 1_024;
 
         public const int MaxToolRounds = 8;
 
-        public static ContextManagementOptions ContextOptions(int maxContext) => new()
+        public static ContextManagementOptions ContextOptions(int maxContext, EstimatingTokenCounter? counter = null) => new()
         {
+            TokenCounter = counter ?? new EstimatingTokenCounter(),
             CompressOldMessages = true,
             MaxContextTokens = maxContext,
-            CompressInBlocksOf = maxContext / 4,
+            // Compress down to 90% of the limit, so this variant sends about as much as truncation, which fills it.
+            CompressInBlocksOf = maxContext / 10,
             KeepRecentMessages = 10,
         };
 
@@ -162,6 +237,13 @@ namespace MemoryBench
             var spent = done.Sum(row => row.CostUsd + row.JudgeCostUsd);
 
             using var model = new AnthropicClient().AsIChatClient(modelId, MaxOutputTokens);
+
+            // One token estimate for the whole run, shared by truncation and the library. It learns the real token
+            // count from every response, as in an application that has been running for a while. With a new
+            // estimate per question, the first call of every question would be sized with the uncorrected
+            // estimate: about 1.34 times over the limit in real tokens, and the library would then compress again on
+            // the second call and lose the prompt cache. Both found on the checks before the run, see the plan.
+            var counter = new EstimatingTokenCounter();
             var questions = new Dictionary<string, Question>();
             await foreach (var question in LongMemEval.ReadAsync(data, ids.ToHashSet()))
             {
@@ -184,8 +266,16 @@ namespace MemoryBench
                         return 0;
                     }
 
-                    var row = await AnswerAsync(model, modelId, questions[id], variant, maxContext, prices);
+                    var row = await AnswerAsync(model, modelId, questions[id], variant, maxContext, counter, prices);
                     spent += row.CostUsd + row.JudgeCostUsd;
+                    if (row.Error is not null)
+                    {
+                        // An API failure (a rate limit, a timeout) is not a wrong answer. Nothing is written, so running
+                        // again retries this question and keeps everything before it.
+                        Console.WriteLine($"{id} {variant} failed: {row.Error}. Stopping. Spent about ${spent:F3} so far.");
+                        return 1;
+                    }
+
                     File.AppendAllText(output, JsonSerializer.Serialize(row, json) + Environment.NewLine);
                     Console.WriteLine($"{id} {variant} correct={row.Correct} cost={row.CostUsd:F4} total={spent:F3}");
                 }
@@ -196,12 +286,65 @@ namespace MemoryBench
 
         private static async Task<Row> AnswerAsync(
             IChatClient model, string modelId, Question question, Variant variant, int maxContext,
-            (double In, double Read, double Write, double Out) prices)
+            EstimatingTokenCounter counter, (double In, double Read, double Write, double Out) prices)
         {
             var started = DateTime.UtcNow;
+            var correction = counter.Correction;
             var tally = new UsageTally(model);
-            var context = ContextOptions(maxContext);
-            var builder = new ChatClientBuilder(tally);
+            var context = ContextOptions(maxContext, counter);
+            var (client, options) = Build(tally, modelId, variant, context, maxContext);
+            ChatResponse? response = null;
+            string? error = null;
+            try
+            {
+                response = await client.GetResponseAsync(question.ToMessages(), options);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                error = $"{exception.GetType().Name}: {exception.Message}";
+            }
+            finally
+            {
+                client.Dispose();
+            }
+
+            // The whole history with its real size is the best lesson for the estimate, and it is free.
+            if (variant == Variant.None && response?.Usage?.InputTokenCount is { } actual)
+            {
+                counter.Observe(question.ToMessages(), options, actual);
+            }
+
+            var answer = response?.Text ?? "";
+            var cost = Cost(tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens, prices);
+
+            var judgeOptions = new ChatOptions
+            {
+                Temperature = 0,
+                RawRepresentationFactory = _ => new MessageCreateParams
+                {
+                    Model = modelId, MaxTokens = 10, Messages = [], Thinking = new ThinkingConfigDisabled(),
+                },
+            };
+            var (correct, judgeUsage) = error is null
+                ? await Judge.GradeAsync(model, judgeOptions, question, answer, CancellationToken.None)
+                : (false, null);
+            var judgeCost = Cost(judgeUsage?.InputTokenCount ?? 0, 0, 0, judgeUsage?.OutputTokenCount ?? 0, prices);
+
+            var calls = response?.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().ToList() ?? [];
+            return new Row(
+                question.Id, question.Type, question.IsAbstention, variant.ToString(), correct && error is null, answer, error,
+                tally.Calls, tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens,
+                tally.LargestInput, context.Store.All().Count,
+                calls.Count(c => c.Name == "context_search"), calls.Count(c => c.Name == "context_restore"),
+                Math.Round(cost, 5), Math.Round(judgeCost, 5), Math.Round((DateTime.UtcNow - started).TotalSeconds, 1),
+                Math.Round(correction, 3));
+        }
+
+        // The same client and options for the run and the capture check.
+        internal static (IChatClient Client, ChatOptions Options) Build(
+            IChatClient model, string modelId, Variant variant, ContextManagementOptions context, int maxContext)
+        {
+            var builder = new ChatClientBuilder(model);
             builder = variant switch
             {
                 Variant.Context => builder
@@ -211,7 +354,7 @@ namespace MemoryBench
                         invoker.AdditionalTools = [.. context.Tools];
                     })
                     .UseContextManagement(context),
-                Variant.Truncate => builder.Use(inner => new TruncatingChatClient(inner, maxContext)),
+                Variant.Truncate => builder.Use(inner => new TruncatingChatClient(inner, maxContext, (EstimatingTokenCounter)context.TokenCounter)),
                 _ => builder,
             };
 
@@ -232,39 +375,17 @@ namespace MemoryBench
                     },
             };
 
-            using var client = builder.Build();
-            ChatResponse? response = null;
-            string? error = null;
-            try
+            return (builder.Build(), options);
+        }
+
+        // Only the answer, for the capture check.
+        internal static async Task AnswerOnlyAsync(IChatClient model, string modelId, Question question, int maxContext)
+        {
+            var (client, options) = Build(model, modelId, Variant.Context, ContextOptions(maxContext), maxContext);
+            using (client)
             {
-                response = await client.GetResponseAsync(question.ToMessages(), options);
+                await client.GetResponseAsync(question.ToMessages(), options);
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                error = $"{exception.GetType().Name}: {exception.Message}";
-            }
-
-            var answer = response?.Text ?? "";
-            var cost = Cost(tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens, prices);
-
-            var judgeOptions = new ChatOptions
-            {
-                Temperature = 0,
-                RawRepresentationFactory = _ => new MessageCreateParams
-                {
-                    Model = modelId, MaxTokens = 10, Messages = [], Thinking = new ThinkingConfigDisabled(),
-                },
-            };
-            var (correct, judgeUsage) = await Judge.GradeAsync(model, judgeOptions, question, answer, CancellationToken.None);
-            var judgeCost = Cost(judgeUsage?.InputTokenCount ?? 0, 0, 0, judgeUsage?.OutputTokenCount ?? 0, prices);
-
-            var calls = response?.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().ToList() ?? [];
-            return new Row(
-                question.Id, question.Type, question.IsAbstention, variant.ToString(), correct && error is null, answer, error,
-                tally.Calls, tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens,
-                tally.LargestInput, context.Store.All().Count,
-                calls.Count(c => c.Name == "context_search"), calls.Count(c => c.Name == "context_restore"),
-                Math.Round(cost, 5), Math.Round(judgeCost, 5), Math.Round((DateTime.UtcNow - started).TotalSeconds, 1));
         }
 
         // The input count is the whole prompt: cache reads and writes are part of it.
@@ -273,6 +394,67 @@ namespace MemoryBench
 
         private static double Price(Arguments arguments, string name) =>
             double.Parse(arguments.Required(name), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Keeps every request body. Offline it answers first with a search, then with text. With forward it sends the
+    /// request on to the API and keeps the response too.
+    /// </summary>
+    internal sealed class CaptureHandler(bool forward) : DelegatingHandler(new HttpClientHandler())
+    {
+        public List<string> Bodies { get; } = [];
+
+        public List<string> Responses { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Bodies.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
+            if (forward)
+            {
+                var real = await base.SendAsync(request, cancellationToken);
+                var text = await real.Content.ReadAsStringAsync(cancellationToken);
+                Responses.Add(text);
+                real.Content = new StringContent(text, System.Text.Encoding.UTF8, "application/json");
+                return real;
+            }
+
+            var content = Bodies.Count == 1
+                ? """[{"type":"tool_use","id":"toolu_1","name":"context_search","input":{"query":"bike"}}]"""
+                : """[{"type":"text","text":"An answer."}]""";
+            var stop = Bodies.Count == 1 ? "tool_use" : "end_turn";
+            var json = $$$"""{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-5-5","content":{{{content}}},"stop_reason":"{{{stop}}}","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}""";
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    /// <summary>A model stand-in for the prefix check: searches once, then answers, and keeps every request.</summary>
+    internal sealed class SearchOnceRecorder : IChatClient
+    {
+        public List<List<ChatMessage>> Calls { get; } = [];
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            Calls.Add([.. messages]);
+            var reply = Calls.Count == 1
+                ? new ChatMessage(ChatRole.Assistant,
+                    [new FunctionCallContent("call-1", "context_search", new Dictionary<string, object?> { ["query"] = "the" })])
+                : new ChatMessage(ChatRole.Assistant, "An answer.");
+            return Task.FromResult(new ChatResponse(reply));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public object? GetService(System.Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
+        {
+        }
     }
 
     /// <summary>A model stand-in for the estimate: it answers nothing and keeps the size of what it was sent.</summary>

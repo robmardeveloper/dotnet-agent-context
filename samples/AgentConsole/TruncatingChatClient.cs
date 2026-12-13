@@ -12,10 +12,15 @@ namespace AgentConsole;
 /// <remarks>
 /// Microsoft's MessageCountingChatReducer is not used for this: it removes every tool call and tool result,
 /// so inside an agent the model would never see what its tools returned.
+/// <para>
+/// A counter can be passed in so that it keeps what it learned from one conversation to the next, as in an
+/// application that has been running for a while.
+/// </para>
 /// </remarks>
-internal sealed class TruncatingChatClient(IChatClient innerClient, int maxContextTokens) : DelegatingChatClient(innerClient)
+internal sealed class TruncatingChatClient(IChatClient innerClient, int maxContextTokens, EstimatingTokenCounter? counter = null)
+    : DelegatingChatClient(innerClient)
 {
-    private readonly EstimatingTokenCounter counter = new();
+    private readonly EstimatingTokenCounter counter = counter ?? new();
 
     public int Truncations { get; private set; }
 
