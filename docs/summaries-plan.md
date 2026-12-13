@@ -167,3 +167,18 @@ to 146%. So not even the 95% target is proven yet. billion-context and the third
   refusals ("I don't have that"), request size and cost, with the cost of writing summaries apart.
 - Target, unchanged: `summary` keeps at least 95% of `none`'s right answers (90% = "as good").
 - Known limit, to state in the README: one model family only.
+
+## Correction: prices over 100,000 tokens (2026-12-14)
+
+The full run was stopped after 18 questions of `none` and 17 of `summary`, because the prices used everywhere so far
+were wrong for long requests. Anthropic's pricing page: a Claude Haiku 5.5 request whose prompt is over 100,000 tokens
+(cache reads and writes included) pays $0.50 input, $0.625 cache write, $0.05 cache read and $2.50 output per million,
+five times the short-prompt prices. Every `none` request here is about 166,000 tokens.
+
+- `none` really costs about $0.085 a question, not $0.017. `summary` stays at $0.037, since its summaries and answers
+  are all under 100,000 tokens.
+- So `summary` is **cheaper than `none` even for a single question**, about 44% of its cost. The cost target is met.
+- Spend recomputed with the right prices (approximate, the provider's bill is the real figure): first run $4.41 (was
+  reported as $1.06), pilot $0.17, the 46 questions $1.69, the stopped run $2.12 (reported $0.92). About $8.40 on
+  LongMemEval, against about $3.85 reported.
+- MemoryBench must price each request by its own prompt size before any further paid run.
