@@ -96,3 +96,29 @@ On the same questions, with the same model:
 
 The real cost per question goes to the user, with the cost of 200 and of 500 questions. Nothing bigger runs without
 their approval.
+
+## What the pilot found (2026-12-13)
+
+The budget of $0.17 stopped the run after 4 questions with summaries (the fifth, temporal-reasoning, ran only with
+`truncate`). Spent: $0.172, inside the $0.20 the user approved.
+
+| Question | Type | `none` (first run) | `context` (first run) | `truncate` (pilot) | `summary` (pilot) |
+|---|---|---|---|---|---|
+| b6019101 | knowledge-update | right | right | wrong | right |
+| a9f6b44c | multi-session | wrong | wrong | wrong | right |
+| ceb54acb | single-session-assistant | wrong | right | wrong | right |
+| 95bcc1c8 | single-session-user | right | right | wrong | right |
+| 0bc8ad92 | temporal-reasoning | wrong | wrong | wrong | not run |
+
+- **Accuracy.** `summary` answered 4 of 4, `none` 2 of the same 4. Four questions prove nothing about the 95% target,
+  but no question that `none` got right was lost, and the multi-session count (the predicted weak spot) came back
+  right after 4 searches.
+- **Size.** The answer request with summaries was 39,800 to 41,200 tokens, 24% of `none` (166,000 to 169,000). Under
+  the 30% target.
+- **Cost, the target missed.** About $0.037 per question: $0.031 to $0.033 for writing 28 or 29 summaries and $0.005
+  for the answer. `none` costs $0.017. On this benchmark every question is a new conversation, so all the summaries
+  are written for one answer. In a real conversation each summary is written once and reused, word for word, by
+  every later request, and those requests are 24% of the size. The benchmark does not show that saving, so the
+  "cost no more than half of `none`" target cannot be met by measuring one question per conversation.
+- **Cache.** In a9f6b44c the second request read 36,588 tokens from the cache: the summaries stayed word for word.
+- `truncate` at 48,000 tokens got 0 of 5. Keeping only the latest sessions does not answer questions about old ones.
