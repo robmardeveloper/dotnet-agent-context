@@ -77,3 +77,39 @@ cached prefix, and truncation is cheap.
 - No run goes over the limit. Then neither truncation nor the library ever acts.
 
 Whatever comes out is published, including a result where the library does no better than truncation.
+
+## Results (added after the runs)
+
+Run on 13 December 2026, `bench/results/results-20261213-132429.csv`. 18 runs, $0.60 in total.
+
+| Task | Variant | Passed | Model calls | Test runs (repeated) | Repeated reads | Restores + searches | Largest request | Cost |
+|---|---|---|---|---|---|---|---|---|
+| 06 | none | 3 of 3 | 7 to 9 | 2 to 3 (0) | 0 | - | 57k to 66k | $0.037 |
+| 06 | truncate | 3 of 3 | 15 to 38 | 5 to 15 (2 to 12) | 12 to 53 | - | 38k to 41k | $0.168 |
+| 06 | context | 3 of 3 | 11 to 15 | 3 to 4 (0) | 6 to 8 | 2 to 5 | 48k to 52k | $0.093 |
+| 07 | none | 3 of 3 | 9 to 10 | 1 to 2 (0) | 0 | - | 34k to 83k | $0.043 |
+| 07 | truncate | 1 of 3 | 26 to 41 | 0 to 4 (0 to 3) | 26 to 52 | - | 23k to 34k | $0.139 |
+| 07 | context | 3 of 3 | 20 to 25 | 1 to 2 (0) | 1 to 3 | 4 to 5 | 29k to 53k | $0.124 |
+
+Costs are the total of the three runs.
+
+### Against the predictions
+
+- **Right:** truncation fetched things again many times. In task 06 it ran the tests up to 15 times, 12 of them with
+  nothing changed, because each new log pushed out what it had already fixed. In task 07 it read the price list
+  again and again.
+- **Right:** the library passed every run and got old results back with `context_restore` and `context_search`
+  instead. It never ran the tests twice without a change.
+- **Worse than predicted for truncation:** it failed 2 of 3 runs of task 07.
+  - In one run it kept reading the price list until it used up its 40 steps, and never wrote the calculator.
+  - In the other, its calculator was right but its own tests expected prices without the rounding rule from the
+    end of the file. It ran out of steps before making them agree.
+- **Wrong:** the library cost more than truncation in tasks 01 to 05, but less in these two tasks ($0.093 against
+  $0.168, and $0.124 against $0.139). Truncation's extra calls cost more than the library's cache rewrites.
+- **Not foreseen:** one test log is about 60,000 characters but about 34,000 tokens. Logs full of paths take
+  about 1.8 characters per token, not 4. So the newest result alone is bigger than the 20,000 token limit.
+  Neither truncation nor the library removes the newest result, because the agent needs to see it. So no variant
+  kept every request under the limit: the largest requests went to 41k with truncation and 53k with the library.
+  A result bigger than the limit is a limit of the library, and the README has to say so.
+- **Unchanged:** with no management at all, the agent passed every run and was the cheapest, at the cost of
+  requests up to 83k tokens. That only works while the whole history fits in the model's window.
