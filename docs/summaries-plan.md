@@ -149,3 +149,21 @@ pilot's budget stopped). Cost $1.69, no errors. Together with the pilot, all 50 
 - The model searched 18 times in 50 questions and never restored a block.
 - Cost target missed on this benchmark, for the reason given after the pilot: every question pays for all its
   summaries at once.
+
+## Plan for the full benchmark (written 2026-12-14, before the run)
+
+Why: 50 questions cannot settle it. The paired test on the 50 (10 questions only `summary` got right, 5 only `none`)
+gives an exact McNemar p of 0.30, and a bootstrap 95% interval for `summary`'s share of `none`'s right answers of 94%
+to 146%. So not even the 95% target is proven yet. billion-context and the third-party check of it used all 500.
+
+- Data: `longmemeval_s_cleaned.json` (the September 2025 cleaned release), all 500 questions. The 450 not yet run are in
+  `bench/memory/rest450.txt`, shuffled with seed 20261214, so if the run stops early what is done is a random sample.
+- Variants: `none` and `summary`, question by question, same model (Claude Haiku 5.5), same judge, same limit (48,000),
+  same prices as before. `none` is run fresh, not reused, for the new questions.
+- Budget: the user approved about $25. Expected $24 (450 x ($0.017 + $0.037), judge about $0.0003 a question). The
+  program stops at $26.
+- Reported after: right answers out of 500 for each, the share of `none`'s right answers with a bootstrap 95%
+  interval, the exact McNemar test on the paired answers, results by question type, how many wrong answers are
+  refusals ("I don't have that"), request size and cost, with the cost of writing summaries apart.
+- Target, unchanged: `summary` keeps at least 95% of `none`'s right answers (90% = "as good").
+- Known limit, to state in the README: one model family only.
