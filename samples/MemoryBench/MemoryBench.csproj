@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Anthropic" />
+    <PackageReference Include="Microsoft.Extensions.AI" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DotnetAgentContext\DotnetAgentContext.csproj" />
+  </ItemGroup>
+
+  <!-- The same baseline, usage tally and argument parsing as the coding agent, so both measurements count alike. -->
+  <ItemGroup>
+    <Compile Include="..\AgentConsole\Arguments.cs" Link="Shared\Arguments.cs" />
+    <Compile Include="..\AgentConsole\TruncatingChatClient.cs" Link="Shared\TruncatingChatClient.cs" />
+    <Compile Include="..\AgentConsole\UsageTally.cs" Link="Shared\UsageTally.cs" />
+  </ItemGroup>
+
+</Project>
