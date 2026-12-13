@@ -86,7 +86,7 @@ Run on 13 December 2026, `bench/results/results-20261213-132429.csv`. 18 runs, $
 |---|---|---|---|---|---|---|---|---|
 | 06 | none | 3 of 3 | 7 to 9 | 2 to 3 (0) | 0 | - | 57k to 66k | $0.037 |
 | 06 | truncate | 3 of 3 | 15 to 38 | 5 to 15 (2 to 12) | 12 to 53 | - | 38k to 41k | $0.168 |
-| 06 | context | 3 of 3 | 11 to 15 | 3 to 4 (0) | 6 to 8 | 2 to 5 | 48k to 52k | $0.093 |
+| 06 | context | 3 of 3 | 11 to 15 | 3 to 4 (0) | 6 to 8 | 1 to 4 | 48k to 52k | $0.093 |
 | 07 | none | 3 of 3 | 9 to 10 | 1 to 2 (0) | 0 | - | 34k to 83k | $0.043 |
 | 07 | truncate | 1 of 3 | 26 to 41 | 0 to 4 (0 to 3) | 26 to 52 | - | 23k to 34k | $0.139 |
 | 07 | context | 3 of 3 | 20 to 25 | 1 to 2 (0) | 1 to 3 | 4 to 5 | 29k to 53k | $0.124 |
