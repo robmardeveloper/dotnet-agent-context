@@ -16,6 +16,8 @@ param(
     [ValidateSet('none', 'truncate', 'context')] [string[]] $Variants = @('none', 'truncate', 'context'),
     [int] $Repetitions = 1,
     [string] $Model = 'claude-haiku-5-5',
+    [int] $MaxContextTokens = 30000,
+    [ValidateSet('on', 'off')] [string] $Thinking = 'on',
     [Parameter(Mandatory)] [double] $InputPerMTok,
     [Parameter(Mandatory)] [double] $CacheReadPerMTok,
     [Parameter(Mandatory)] [double] $CacheWritePerMTok,
@@ -66,7 +68,7 @@ $rows = @()
             $resultFile = Join-Path $workspace 'agent-result.json'
             $ErrorActionPreference = 'Continue'
             dotnet $agent --workspace $workspace --task (Join-Path $task.FullName 'task.md') `
-                --variant $variant --model $Model --out $resultFile *> (Join-Path $workspace 'agent.log')
+                --variant $variant --model $Model --max-context $MaxContextTokens --thinking $Thinking --out $resultFile *> (Join-Path $workspace 'agent.log')
             $ErrorActionPreference = 'Stop'
 
             Copy-BenchOverlay -Task $task.FullName -Overlay 'check' -Workspace $workspace

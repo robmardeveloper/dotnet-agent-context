@@ -14,10 +14,16 @@ public sealed class ContextManagementOptions
     /// </summary>
     public int CompressInBlocksOf { get; set; } = 10_000;
 
-    /// <summary>The most recent tool results are never compressed, because the model is probably still using them. Default 3.</summary>
+    /// <summary>
+    /// The most recent tool results, and the calls that asked for them, are never compressed, because the model is
+    /// probably still using them. Default 3.
+    /// </summary>
     public int KeepRecentToolResults { get; set; } = 3;
 
-    /// <summary>Smaller tool results are left alone: their summary would save little. Default 500 tokens.</summary>
+    /// <summary>
+    /// Smaller tool results, and tool calls with shorter arguments, are left alone: their summary would save little.
+    /// Default 500 tokens.
+    /// </summary>
     public int MinToolResultTokens { get; set; } = 500;
 
     /// <summary>How tokens are counted. By default a character estimate that corrects itself with real usage.</summary>

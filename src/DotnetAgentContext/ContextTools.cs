@@ -22,12 +22,12 @@ internal static class ContextTools
         AIFunctionFactory.Create(
             ([Description("The id from the compressed result, for example ctx-3f9a1c2b.")] string id) => Restore(options, id),
             RestoreName,
-            "Returns the full text of an earlier tool result that was compressed to save context."),
+            "Returns the full text of an earlier tool result, or of an earlier tool call's arguments, that was compressed to save context."),
         AIFunctionFactory.Create(
             ([Description("Text to look for. Not case sensitive. Leave it empty to list every compressed result.")] string query) =>
                 Search(options, query),
             SearchName,
-            "Searches the full text of compressed tool results and returns the matching lines with their ids."),
+            "Searches the full text of compressed tool results and arguments and returns the matching lines with their ids."),
     ];
 
     internal static string Restore(ContextManagementOptions options, string id)

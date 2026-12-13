@@ -15,14 +15,17 @@ internal readonly record struct Compaction(
     IReadOnlyList<ChatMessage> Messages, int TokensBefore, int TokensAfter, int NewlyCompressed, int Reused);
 
 /// <summary>
-/// Replaces old tool results with short summaries and keeps the originals in an <see cref="IContextStore"/>.
+/// Replaces old tool results, and the long arguments of old tool calls, with short summaries and keeps the originals
+/// in an <see cref="IContextStore"/>.
 /// </summary>
 /// <remarks>
+/// Tool results are what the agent reads. Long call arguments are what it writes, for example the content of a file
+/// it saved. Both stay in the history and both can fill it, so both are compressed the same way.
 /// The caller sends its full, untouched history on every request, so the compressor works in two steps:
 /// <list type="number">
-/// <item>Results compressed before are replaced again with the exact same summary. The start of the conversation
+/// <item>Results and arguments compressed before are replaced again with the exact same summary. The start of the conversation
 /// the model sees stays identical from one request to the next, so the provider's prompt cache keeps working.</item>
-/// <item>Only if the estimate is still over <see cref="ContextManagementOptions.MaxContextTokens"/>, more results are
+/// <item>Only if the estimate is still over <see cref="ContextManagementOptions.MaxContextTokens"/>, more of them are
 /// compressed, oldest first, until it drops below the limit minus <see cref="ContextManagementOptions.CompressInBlocksOf"/>.
 /// That margin means the next requests fit without compressing again, so the cache breaks once per block, not on every
 /// turn.</item>
@@ -35,16 +38,15 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
         var counter = options.TokenCounter;
         var before = counter.CountTokens(history, chatOptions);
         var calls = FindCalls(history);
-        var results = FindResults(history);
+        var items = FindItems(history);
         var working = history.ToArray();
         var replaced = new HashSet<(int Message, int Content)>();
 
-        // Step 1: put back the summaries of results compressed in earlier requests.
+        // Step 1: put back the summaries of results and arguments compressed in earlier requests.
         var reused = 0;
-        foreach (var position in results)
+        foreach (var position in items)
         {
-            var result = Result(history, position);
-            if (options.Store.Find(IdFor(result)) is { } known)
+            if (options.Store.Find(IdFor(history, position)) is { } known)
             {
                 Replace(working, position, known.Summary);
                 replaced.Add(position);
@@ -58,26 +60,25 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
             return new Compaction(working, before, tokens, 0, reused);
         }
 
-        // Step 2: compress more, oldest first, never the most recent results.
+        // Step 2: compress more, oldest first, never the most recent tool calls and results.
         var target = options.MaxContextTokens - options.CompressInBlocksOf;
-        var candidates = results.Take(Math.Max(0, results.Count - options.KeepRecentToolResults));
+        var protectedFrom = ProtectedFrom(history);
         var compressed = 0;
-        foreach (var position in candidates)
+        foreach (var position in items.Where(p => p.Message < protectedFrom))
         {
             if (tokens <= target)
             {
                 break;
             }
 
-            if (replaced.Contains(position) || TryCompress(Result(history, position), calls) is not { } entry)
+            if (replaced.Contains(position) || TryCompress(history, position, calls) is not { } compression)
             {
                 continue;
             }
 
-            var saved = Tokens(Text(Result(history, position))) - Tokens(entry.Summary);
-            options.Store.Save(entry);
-            Replace(working, position, entry.Summary);
-            tokens -= saved;
+            options.Store.Save(compression.Entry);
+            Replace(working, position, compression.Entry.Summary);
+            tokens -= compression.Saved;
             compressed++;
         }
 
@@ -85,13 +86,59 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
     }
 
     /// <summary>The id the model sees. It comes from the call id and the text, so it is the same on every request.</summary>
-    internal static string IdFor(FunctionResultContent result)
+    internal static string IdFor(FunctionResultContent result) => Id(result.CallId + "\n" + Text(result));
+
+    /// <summary>The id of a call's compressed arguments. Marked apart, so it never matches the id of its result.</summary>
+    internal static string IdFor(FunctionCallContent call) => Id("arguments\n" + call.CallId + "\n" + Json(call.Arguments!));
+
+    private static string Id(string text) => "ctx-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..8];
+
+    private static string IdFor(IReadOnlyList<ChatMessage> history, (int Message, int Content) position) =>
+        history[position.Message].Contents[position.Content] switch
+        {
+            FunctionResultContent result => IdFor(result),
+            FunctionCallContent call => IdFor(call),
+            _ => throw new InvalidOperationException("Only tool calls and results are compressed."),
+        };
+
+    // The last KeepRecentToolResults results, and the calls that asked for them, are left whole: the model is
+    // probably still using them. Everything from the first of those messages on is protected.
+    private int ProtectedFrom(IReadOnlyList<ChatMessage> history)
     {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(result.CallId + "\n" + Text(result)));
-        return "ctx-" + Convert.ToHexStringLower(bytes)[..8];
+        var results = FindResults(history);
+        if (options.KeepRecentToolResults == 0)
+        {
+            return history.Count;
+        }
+
+        if (results.Count <= options.KeepRecentToolResults)
+        {
+            return 0;
+        }
+
+        var firstKept = results[^options.KeepRecentToolResults];
+        var callId = Result(history, firstKept).CallId;
+        for (var m = firstKept.Message; m >= 0; m--)
+        {
+            if (history[m].Contents.OfType<FunctionCallContent>().Any(call => call.CallId == callId))
+            {
+                return m;
+            }
+        }
+
+        return firstKept.Message;
     }
 
-    private CompressedResult? TryCompress(FunctionResultContent result, Dictionary<string, FunctionCallContent> calls)
+    private (CompressedResult Entry, int Saved)? TryCompress(
+        IReadOnlyList<ChatMessage> history, (int Message, int Content) position, Dictionary<string, FunctionCallContent> calls) =>
+        history[position.Message].Contents[position.Content] switch
+        {
+            FunctionResultContent result => TryCompress(result, calls),
+            FunctionCallContent call => TryCompress(call),
+            _ => null,
+        };
+
+    private (CompressedResult Entry, int Saved)? TryCompress(FunctionResultContent result, Dictionary<string, FunctionCallContent> calls)
     {
         if (result.Exception is not null)
         {
@@ -118,7 +165,54 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
             return null;
         }
 
-        return new CompressedResult(id, toolName, text, ToolResultSummary.Create(id, toolName, arguments, text, saved));
+        var summary = ToolResultSummary.Create(id, toolName, arguments, text, saved);
+        return (new CompressedResult(id, toolName, text, summary), originalTokens - Tokens(summary));
+    }
+
+    // Only the long argument values are replaced. Short ones, such as a file path, stay as they were, so the model
+    // still sees what the call did.
+    private (CompressedResult Entry, int Saved)? TryCompress(FunctionCallContent call)
+    {
+        if (call.Arguments is not { Count: > 0 } arguments)
+        {
+            return null;
+        }
+
+        var original = Json(arguments);
+        var originalTokens = Tokens(original);
+        if (originalTokens < options.MinToolResultTokens)
+        {
+            return null;
+        }
+
+        var id = IdFor(call);
+        var shortened = new Dictionary<string, object?>();
+        // What context_restore gives back: each argument as plain text, so multi-line content reads (and is searched)
+        // line by line instead of as one escaped JSON string.
+        var readable = new StringBuilder();
+        foreach (var (name, value) in arguments)
+        {
+            var text = value switch
+            {
+                null => null,
+                string s => s,
+                JsonElement { ValueKind: JsonValueKind.String } json => json.GetString(),
+                var other => Json(other),
+            };
+            shortened[name] = text is not null && text.Length > ToolResultSummary.MaxArgumentsLength
+                ? ToolResultSummary.ForArgument(id, name, text)
+                : value;
+            readable.Append("--- ").Append(name).Append(" ---\n").Append(text).Append('\n');
+        }
+
+        var summary = Json(shortened);
+        var saved = originalTokens - Tokens(summary);
+        if (saved <= 0)
+        {
+            return null;
+        }
+
+        return (new CompressedResult(id, call.Name, readable.ToString(), summary), saved);
     }
 
     private int Tokens(string text) =>
@@ -135,14 +229,21 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
         return calls;
     }
 
-    private static List<(int Message, int Content)> FindResults(IReadOnlyList<ChatMessage> history)
+    private static List<(int Message, int Content)> FindResults(IReadOnlyList<ChatMessage> history) =>
+        Find(history, content => content is FunctionResultContent);
+
+    // Tool calls and results, in the order they appear: that order is oldest first.
+    private static List<(int Message, int Content)> FindItems(IReadOnlyList<ChatMessage> history) =>
+        Find(history, content => content is FunctionResultContent or FunctionCallContent);
+
+    private static List<(int Message, int Content)> Find(IReadOnlyList<ChatMessage> history, Func<AIContent, bool> match)
     {
         var positions = new List<(int, int)>();
         for (var m = 0; m < history.Count; m++)
         {
             for (var c = 0; c < history[m].Contents.Count; c++)
             {
-                if (history[m].Contents[c] is FunctionResultContent)
+                if (match(history[m].Contents[c]))
                 {
                     positions.Add((m, c));
                 }
@@ -159,9 +260,14 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
     private static void Replace(ChatMessage[] working, (int Message, int Content) position, string summary)
     {
         var message = working[position.Message];
-        var original = (FunctionResultContent)message.Contents[position.Content];
         var contents = message.Contents.ToList();
-        contents[position.Content] = new FunctionResultContent(original.CallId, summary);
+        contents[position.Content] = message.Contents[position.Content] switch
+        {
+            FunctionResultContent result => new FunctionResultContent(result.CallId, summary),
+            FunctionCallContent call => new FunctionCallContent(call.CallId, call.Name,
+                JsonSerializer.Deserialize<Dictionary<string, object?>>(summary, AIJsonUtilities.DefaultOptions)),
+            var other => other,
+        };
 
         var copy = message.Clone();
         copy.Contents = contents;

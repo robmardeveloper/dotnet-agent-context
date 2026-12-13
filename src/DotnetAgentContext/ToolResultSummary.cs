@@ -46,6 +46,17 @@ internal static class ToolResultSummary
         return builder.ToString();
     }
 
+    /// <summary>
+    /// The short text that replaces one long argument of an old tool call, for example the content of a file the agent
+    /// wrote. It keeps the first line, so the model still recognises what it wrote.
+    /// </summary>
+    public static string ForArgument(string id, string name, string value)
+    {
+        var lines = value.ReplaceLineEndings("\n").TrimEnd('\n').Split('\n');
+        return string.Create(CultureInfo.InvariantCulture,
+            $"[{id}] {name} compressed: {lines.Length} lines, {value.Length} characters, starting with \"{Cut(lines[0], MaxLineLength)}\". Call context_restore with id \"{id}\" to get the full arguments.");
+    }
+
     private static void AppendLines(StringBuilder builder, IEnumerable<string> lines)
     {
         foreach (var line in lines)

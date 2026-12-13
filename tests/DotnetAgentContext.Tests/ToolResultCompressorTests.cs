@@ -187,4 +187,80 @@ public class ToolResultCompressorTests
 
         Assert.Throws<ArgumentOutOfRangeException>(() => new ContextManagingChatClient(fake, options));
     }
+
+    /// <summary>The agent writes files: each call carries a long content argument and gets a short result back.</summary>
+    private static List<ChatMessage> WritingHistory(int calls)
+    {
+        var history = new List<ChatMessage> { new(ChatRole.User, "Add the feature.") };
+        for (var i = 1; i <= calls; i++)
+        {
+            history.Add(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent($"call-{i}", "write_file", new Dictionary<string, object?> { ["path"] = $"src/File{i}.cs", ["content"] = BigResult })]));
+            history.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", "Written.")]));
+        }
+
+        return history;
+    }
+
+    private static List<FunctionCallContent> Calls(IReadOnlyList<ChatMessage> messages) =>
+        [.. messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>()];
+
+    private static string Argument(FunctionCallContent call, string name) => call.Arguments![name] switch
+    {
+        string text => text,
+        System.Text.Json.JsonElement json => json.GetString()!,
+        var other => other!.ToString()!,
+    };
+
+    [Fact]
+    public void Compact_LongArgumentsOfOldCalls_AreCompressedAndTheShortOnesKept()
+    {
+        var options = Options();
+        var history = WritingHistory(6);
+
+        var result = new ToolResultCompressor(options).Compact(history, null);
+
+        var calls = Calls(result.Messages);
+        Assert.True(result.NewlyCompressed > 0);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens - options.CompressInBlocksOf);
+        var first = calls[0];
+        Assert.Equal("call-1", first.CallId);
+        Assert.Equal("write_file", first.Name);
+        Assert.Equal("src/File1.cs", Argument(first, "path"));
+        Assert.StartsWith("[ctx-", Argument(first, "content"), StringComparison.Ordinal);
+        Assert.Contains("line 001", Argument(first, "content"), StringComparison.Ordinal);
+        // The last call is never touched, and the caller's history is not changed.
+        Assert.Equal(BigResult, Argument(calls[^1], "content"));
+        Assert.Equal(BigResult, Argument(Calls(history)[0], "content"));
+    }
+
+    [Fact]
+    public void Compact_CompressedArguments_CanBeRestoredAsPlainText()
+    {
+        var options = Options();
+
+        var result = new ToolResultCompressor(options).Compact(WritingHistory(6), null);
+
+        var content = Argument(Calls(result.Messages)[0], "content");
+        var id = content[1..content.IndexOf(']', StringComparison.Ordinal)];
+        var restored = ContextTools.Restore(options, id);
+        Assert.Contains("--- path ---\nsrc/File1.cs", restored, StringComparison.Ordinal);
+        Assert.Contains("--- content ---\n" + BigResult, restored, StringComparison.Ordinal);
+        Assert.Contains($"[{id}] line 5:", ContextTools.Search(options, "line 002"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Compact_CompressedArguments_AreTheSameOnTheNextRequest()
+    {
+        var compressor = new ToolResultCompressor(Options());
+        static List<string> Contents(Compaction c) => [.. Calls(c.Messages).Select(call => Argument(call, "content"))];
+
+        var first = Contents(compressor.Compact(WritingHistory(6), null));
+        var second = compressor.Compact(WritingHistory(7), null);
+
+        var compressedBefore = first.Where(t => t != BigResult).ToList();
+        Assert.NotEmpty(compressedBefore);
+        Assert.Equal(compressedBefore, Contents(second).Take(compressedBefore.Count));
+        Assert.True(second.Reused >= compressedBefore.Count);
+    }
 }

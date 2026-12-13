@@ -43,7 +43,9 @@ internal sealed record RunResult(
     int Restores,
     int Searches,
     int Truncations,
-    double Seconds);
+    double Seconds,
+    IReadOnlyList<CallShape> Calls,
+    IReadOnlyList<string> LargestRequest);
 
 /// <summary>A small coding agent: one task, the coding tools and a tool loop, with the chosen context handling.</summary>
 internal static class CodingAgent
@@ -122,6 +124,8 @@ internal static class CodingAgent
             calls.Count(c => c.Name == "context_restore"),
             calls.Count(c => c.Name == "context_search"),
             truncating?.Truncations ?? 0,
-            Math.Round(stopwatch.Elapsed.TotalSeconds, 1));
+            Math.Round(stopwatch.Elapsed.TotalSeconds, 1),
+            tally.Shapes,
+            tally.LargestRequest);
     }
 }

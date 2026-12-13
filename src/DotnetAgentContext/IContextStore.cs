@@ -2,10 +2,13 @@ using System.Collections.Concurrent;
 
 namespace DotnetAgentContext;
 
-/// <summary>A tool result that was taken out of the context, kept whole so the model can ask for it back.</summary>
+/// <summary>
+/// A tool result, or the long arguments of a tool call, taken out of the context and kept whole so the model can ask
+/// for it back.
+/// </summary>
 /// <param name="Id">The short id the model sees in the summary, for example <c>ctx-3f9a1c2b</c>.</param>
-/// <param name="ToolName">The tool that produced the result.</param>
-/// <param name="Original">The full text of the result.</param>
+/// <param name="ToolName">The tool that produced the result, or that was called with the arguments.</param>
+/// <param name="Original">The full text of the result, or the arguments as plain text, one section per argument.</param>
 /// <param name="Summary">The text that replaced it in the conversation. Reused word for word on every request.</param>
 public sealed record CompressedResult(string Id, string ToolName, string Original, string Summary);
 
