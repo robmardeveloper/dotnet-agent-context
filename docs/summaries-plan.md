@@ -252,3 +252,40 @@ Run as planned, all 600 answers, no error. Results in `bench/results/mab-2026121
   does not find the fact and says it does not know. The summaries put the same facts in a fifth of the space.
 - Total spend $12.90, against $13.54 expected.
 - Not comparable one to one with published MemoryAgentBench scores (their judge is GPT-4o). One model family only.
+
+## Plan: inside the limit, and against Microsoft's reducer (written 2026-12-14, before the run)
+
+The run above had one flaw: on these histories the summaries alone came to about 108,000 tokens, over the 48,000
+limit, so `summary` sent more than the limit allowed. The library now merges groups of 8 summaries into one when they
+do not fit, and groups of groups if needed (commit 5170d7b). Restoring a group gives back its summaries with their
+ids, so every message can still be restored. This run measures two things:
+
+1. Whether `summary` keeps its right answers now that it stays inside the limit.
+2. How it compares with what .NET developers have today: `SummarizingChatReducer` from Microsoft.Extensions.AI.
+
+**Variants.** The same 300 questions, the same model (Claude Haiku 5.5, thinking off), the same judge and prompts.
+
+- `summary`: this library with the merge, `MaxContextTokens` 48,000, the tools as before.
+- `reducer`: Microsoft's `SummarizingChatReducer` as it ships, with its own prompt (a summary of at most five
+  sentences that folds in the previous one). Only the two counts are chosen: keep 60 messages and summarize when 30
+  more arrive, so it keeps 60 to 90 messages, about 25,000 to 39,000 tokens, the size `summary` sends. It is used as in
+  a live chat: the messages arrive one at a time and the reducer runs whenever it has too many, about 40 summaries
+  per history. The reduced history is made once per history and reused by its 60 questions. No tools: the reducer
+  keeps no originals, so there is nothing to search.
+- `none` is not run again. Its 136 of 300 from the run above is the reference.
+
+**Expected, from the rehearsal with the fake API.** `summary` requests have a median of about 35,000 tokens, all
+under the 100,000-token price tier. Cost about $1.02 for `summary` and $0.38 for `reducer`, $1.42 with the judge.
+The rehearsal of the previous run predicted $13.54 and the run cost $12.90.
+
+**Budget.** Stop at $4.
+
+**Decision rule, written before the run.**
+
+- Target for `summary`: at least 95% of `none`'s right answers (129 of 300), and not significantly worse than the
+  old `summary` (164).
+- Against `reducer`: McNemar exact test on the paired questions, p < 0.05, and the bootstrap interval of the ratio.
+  Whatever the result, it goes in the README as it comes out.
+
+**What it does not show.** One model family, a Haiku judge, one benchmark. The reducer is tested with its default
+prompt. A tuned prompt might do better, and the README will say so.

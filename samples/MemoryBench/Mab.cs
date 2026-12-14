@@ -90,6 +90,10 @@ internal static class Mab
         // With --dry-run yes no request leaves the machine: a stand-in for the API answers, with a simulated prompt
         // cache, so the run shows what it would send, what the cache would save and what it would cost.
         var dryRun = arguments.Optional("dry-run") == "yes";
+        // Microsoft's reducer keeps the newest messages and folds the rest into one summary: with 60 and 30 it keeps
+        // between 60 and 90 messages, about 25,000 to 37,000 tokens here, the size of this library's summary variant.
+        var reducerTarget = int.Parse(arguments.Optional("reducer-target") ?? "60", CultureInfo.InvariantCulture);
+        var reducerThreshold = int.Parse(arguments.Optional("reducer-threshold") ?? "30", CultureInfo.InvariantCulture);
 
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         var done = File.Exists(output)
@@ -112,6 +116,9 @@ internal static class Mab
             // One store and one token estimate per history and variant, kept across its questions.
             var store = new InMemoryContextStore();
             var counter = new EstimatingTokenCounter();
+            // The reducer's history is made once per history and charged to the first question that uses it.
+            List<ChatMessage>? reduced = null;
+            (int Calls, double Cost)? reduction = null;
             foreach (var question in context.Questions.Take(perContext))
             {
                 foreach (var variant in variants)
@@ -127,8 +134,27 @@ internal static class Mab
                         return 0;
                     }
 
+                    if (variant == Variant.Reducer && reduced is null)
+                    {
+                        (reduced, var calls, var cost) = await ReduceAsync(model, prices, question, reducerTarget, reducerThreshold);
+                        reduction = (calls, cost);
+                        Console.WriteLine($"{context.Id} reduced to {reduced.Count} messages with {calls} summaries, ${cost:F4}");
+                    }
+
                     var row = await Bench.AnswerAsync(model, modelId, question, variant, maxContext, counter, prices,
-                        variant == Variant.Summary ? store : null) with { Context = context.Id };
+                        variant == Variant.Summary ? store : null,
+                        variant == Variant.Reducer ? reduced : null) with { Context = context.Id };
+                    if (variant == Variant.Reducer && reduction is { } made)
+                    {
+                        row = row with
+                        {
+                            CostUsd = Math.Round(row.CostUsd + made.Cost, 5),
+                            SummaryCalls = row.SummaryCalls + made.Calls,
+                            SummaryCostUsd = Math.Round(row.SummaryCostUsd + made.Cost, 5),
+                        };
+                        reduction = null;
+                    }
+
                     spent += row.CostUsd + row.JudgeCostUsd;
                     if (row.Error is not null)
                     {
@@ -144,6 +170,33 @@ internal static class Mab
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// The history as Microsoft's SummarizingChatReducer leaves it in a live chat: the messages arrive one at a time and
+    /// the reducer runs whenever there are more than it allows, folding the oldest ones and its last summary into a new
+    /// summary. Its own prompt and settings, as it ships, only the two counts are chosen.
+    /// </summary>
+    internal static async Task<(List<ChatMessage> Messages, int Calls, double Cost)> ReduceAsync(
+        IChatClient model, Prices prices, Question question, int target, int threshold)
+    {
+        var tally = new UsageTally(model) { Pricer = prices.Of };
+#pragma warning disable MEAI001 // Experimental in Microsoft.Extensions.AI.
+        var reducer = new SummarizingChatReducer(tally, target, threshold);
+#pragma warning restore MEAI001
+        var history = question.ToMessages();
+        history.RemoveAt(history.Count - 1);
+        var messages = new List<ChatMessage>();
+        foreach (var message in history)
+        {
+            messages.Add(message);
+            if (messages.Count > target + threshold)
+            {
+                messages = [.. await reducer.ReduceAsync(messages, CancellationToken.None)];
+            }
+        }
+
+        return (messages, tally.Calls, tally.CostUsd);
     }
 }
 

@@ -187,6 +187,9 @@ namespace MemoryBench
         Truncate,
         Context,
         Summary,
+
+        /// <summary>Microsoft's SummarizingChatReducer, as it ships, with a history it has reduced turn by turn.</summary>
+        Reducer,
     }
 
     /// <summary>One row of the results: one question answered with one variant, and its grade.</summary>
@@ -354,8 +357,11 @@ namespace MemoryBench
         // With a store, the summaries made for earlier questions on the same history are reused.
         internal static async Task<Row> AnswerAsync(
             IChatClient model, string modelId, Question question, Variant variant, int maxContext,
-            EstimatingTokenCounter counter, Prices prices, IContextStore? store = null)
+            EstimatingTokenCounter counter, Prices prices, IContextStore? store = null,
+            IReadOnlyList<ChatMessage>? history = null)
         {
+            // With a history already reduced, the question goes after it instead of after the whole history.
+            List<ChatMessage> Messages() => history is null ? question.ToMessages() : [.. history, question.ToMessages()[^1]];
             var started = DateTime.UtcNow;
             var correction = counter.Correction;
             // Priced call by call: a request over the long-prompt threshold pays the higher tier on its own.
@@ -372,7 +378,7 @@ namespace MemoryBench
             string? error = null;
             try
             {
-                response = await client.GetResponseAsync(question.ToMessages(), options);
+                response = await client.GetResponseAsync(Messages(), options);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -386,7 +392,7 @@ namespace MemoryBench
             // The whole history with its real size is the best lesson for the estimate, and it is free.
             if (variant == Variant.None && response?.Usage?.InputTokenCount is { } actual)
             {
-                counter.Observe(question.ToMessages(), options, actual);
+                counter.Observe(Messages(), options, actual);
             }
 
             var answer = response?.Text ?? "";
