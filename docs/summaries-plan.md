@@ -356,3 +356,38 @@ $4 approved.
 **What it does not show.** One model family, a Haiku judge, one benchmark, five histories. The reducer ran with its
 default prompt and counts chosen to match the size `summary` sends. A tuned prompt or a larger window would likely do
 better. The loss against the previous `summary` points at the merge prompt as the next thing to improve.
+
+## Plan: recall (written 2026-12-15, before the run)
+
+**Why the drop.** I looked at the 60 questions the previous `summary` got right and the new one got wrong, with no API
+call. The model searched in only 12 of them, and 34 of its answers say it has no record of the fact. In 48 the answer is
+in the stored originals, and a BM25 search with the question as the query puts it in the top 20 lines for 33. So the
+facts were there and the search would have found most of them. The model did not ask.
+
+The instructions already told it to search before saying it does not know (`SummaryVariantInstructions`). A second
+instruction would not change much. The fix has to come from the library.
+
+**What changed.** `RecallLines` (off by default). When it is above zero, the client takes the words of the last user
+message, ranks the stored originals with the same BM25 as `context_search`, and appends the best lines to that message,
+each with the id that `context_restore` reads. Words with no letter are left out of the query: the benchmark puts the
+date in front of each question, and with the bare numbers the right line was in the top 20 for only 17 of the 60 lost
+questions (28 without them). Lines that would go over the limit are dropped.
+
+**What runs.** One new variant, `recall`: `summary` with `RecallLines = 20`. The same 300 questions, histories, model,
+judge, prompts and limit (48,000 tokens) as the run of 2026-12-15. The other variants are not run again: their results
+are paired by question with this one.
+
+**Rehearsal, with no API call.** 300 of 300 questions with no error, largest request 37,679 tokens, estimated cost
+$1.04. The rehearsal for the previous run said $1.39 and the run cost $1.38. Budget cap: $2.
+
+**Prediction.** About 150 of 300. Recall should win back the lost questions whose answer the search finds, but not
+those where the merged summary misleads the model.
+
+**Decision rule.** `recall` against `summary` (137), paired, two-sided McNemar test:
+
+- Significantly better (p < 0.05): recall works. The README recommends it and shows both numbers.
+- Not significantly different: recall is kept as an option, and the README says it made no measurable difference here.
+- Significantly worse: it is removed before the README.
+
+Also reported, with no decision attached: `recall` against the previous `summary` (164, over the limit) and against
+`none` (136), with the ratio of right answers and its 95% bootstrap interval.
