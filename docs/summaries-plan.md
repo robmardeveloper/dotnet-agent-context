@@ -226,3 +226,29 @@ under the API's rules. All 600 answers ran with no error. Results:
 - Not comparable one to one with published MemoryAgentBench scores: their judge is GPT-4o, ours is Claude Haiku 5.5.
 - Known limits: one model family. The data seems built from the original LongMemEval, not the cleaned release, and
   some sessions are dated after the date of some questions.
+
+## The long conversation: results (2026-12-14)
+
+Run as planned, all 600 answers, no error. Results in `bench/results/mab-20261214.jsonl`, summed up by
+`bench/memory/mab-report.py`.
+
+| | `none` (whole history) | `summary` |
+| --- | --- | --- |
+| Right answers | 136 of 300 (45.3%) | **164 of 300 (54.7%)** |
+| Cost of the 300 answers | $9.83 | **$3.05**, of which $0.52 writing summaries |
+| Average request | about 540,000 tokens | about 108,000 tokens |
+| Share of input read from the cache | 98% | 98% |
+| Wrong answers that are refusals ("I don't know") | 138 of 164 | 84 of 136 |
+
+- Paired: 57 questions only `summary` got right, 29 only `none`. Exact McNemar p = 0.003. `summary` gets 121% of
+  `none`'s right answers, bootstrap 95% interval 107% to 137%. **Target met: `summary` keeps more than 95% of
+  `none`'s right answers, and here it is significantly better.**
+- Better on 4 of the 5 histories, and on 5 of the 6 question types (knowledge-update 25 against 26).
+  Single-session-user 39 against 29, multi-session 34 against 27, temporal-reasoning 35 against 29.
+- Both got the 13 abstention questions right.
+- Cost: 31% of `none`. The summaries of each history were written once (about $0.10) and reused by its 60 questions.
+- The model searched in 52 of 300 questions (112 searches) and restored a block twice.
+- Why `none` does worse: most of its wrong answers are refusals. With 540,000 tokens in front of it, the model often
+  does not find the fact and says it does not know. The summaries put the same facts in a fifth of the space.
+- Total spend $12.90, against $13.54 expected.
+- Not comparable one to one with published MemoryAgentBench scores (their judge is GPT-4o). One model family only.
