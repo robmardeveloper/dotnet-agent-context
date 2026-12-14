@@ -39,7 +39,8 @@ internal static class ContextTools
 
     internal static string Search(ContextManagementOptions options, string query)
     {
-        var results = options.Store.All();
+        // Merged groups of summaries are left out: their text is already in the blocks they were made from.
+        var results = options.Store.All().Where(r => r.ToolName != ConversationCompressor.GroupSourceName).ToList();
         options.Metrics.Searched();
         if (results.Count == 0)
         {

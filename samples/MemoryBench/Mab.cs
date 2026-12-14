@@ -241,6 +241,9 @@ internal sealed class FakeAnthropicHandler : HttpMessageHandler
 {
     public const double CharactersPerToken = 2.94;
     public const double SummaryShare = 0.24;
+
+    /// <summary>A merge of summaries is the first third of them, what the merge rules ask for.</summary>
+    public const double MergeShare = 0.33;
     public const double SearchShare = 0.36;
     private const int Lookback = 20;
 
@@ -267,6 +270,14 @@ internal sealed class FakeAnthropicHandler : HttpMessageHandler
             content = Text(summary);
             stop = "end_turn";
             output = (long)(summary.Length / CharactersPerToken);
+        }
+        else if (system.Contains("You merge consecutive summaries", StringComparison.Ordinal))
+        {
+            var text = CacheBreakpointHandler.TextOf(messages[^1]!);
+            var merged = text[..(int)(text.Length * MergeShare)];
+            content = Text(merged);
+            stop = "end_turn";
+            output = (long)(merged.Length / CharactersPerToken);
         }
         else if (body["tools"] is JsonArray { Count: > 0 } && !messages.Any(m => m!.ToJsonString().Contains("\"tool_result\"", StringComparison.Ordinal))
             && Searches(body))

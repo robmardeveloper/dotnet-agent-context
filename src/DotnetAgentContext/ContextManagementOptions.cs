@@ -59,6 +59,13 @@ public sealed class ContextManagementOptions
     public ChatOptions? MessageSummarizerOptions { get; set; }
 
     /// <summary>
+    /// With <see cref="MessageSummarizer"/>, when even the summaries of old blocks do not fit, this many consecutive
+    /// summaries are merged into one, oldest first, and this many merged groups into one more if needed. Restoring a
+    /// group gives back the summaries it was made from, each with its own id, so nothing is lost. Default 8.
+    /// </summary>
+    public int SummaryGroupSize { get; set; } = 8;
+
+    /// <summary>
     /// How many blocks <see cref="MessageSummarizer"/> may summarize at the same time, when a long history arrives at
     /// once. Default 4.
     /// </summary>
@@ -99,6 +106,7 @@ public sealed class ContextManagementOptions
         ArgumentOutOfRangeException.ThrowIfNegative(KeepRecentMessages);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MessageBlockCharacters);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxParallelSummaries);
+        ArgumentOutOfRangeException.ThrowIfLessThan(SummaryGroupSize, 2);
         ArgumentNullException.ThrowIfNull(TokenCounter);
         ArgumentNullException.ThrowIfNull(Store);
         ArgumentNullException.ThrowIfNull(Metrics);

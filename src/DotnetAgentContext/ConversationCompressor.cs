@@ -35,6 +35,12 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     public const string SourceName = "conversation";
 
     /// <summary>
+    /// The "tool" of a merged group of summaries. Search leaves these out: the text they hold is already in the blocks
+    /// they were made from, word for word.
+    /// </summary>
+    public const string GroupSourceName = "conversation summaries";
+
+    /// <summary>
     /// What a written summary is expected to save, as a share of the block, when choosing how many blocks to summarize
     /// at once. Summaries aim at an eighth of the block. A lower guess picks a block too many rather than one too few.
     /// </summary>
@@ -58,6 +64,21 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
         - Aim for about one eighth of the length of the original.
         """;
 
+    /// <summary>The rules for merging summaries when even the summaries do not fit.</summary>
+    public const string MergeInstructions = """
+        You merge consecutive summaries of a conversation into one shorter summary. Your summary replaces them: what you
+        leave out can only be found again by searching the original conversation.
+
+        Rules:
+        - Keep word for word every name, number, amount, price, quantity, size, date, time and duration.
+        - Keep every fact the user gives about themselves, and every change to something said before. When a later
+          summary updates an earlier fact, keep both, each with its date.
+        - Keep specific answers and recommendations of the assistant only when they hold names, numbers or lists.
+        - Keep the dates, and each fact with its date. Keep the order of the conversation.
+        - Drop what is generic or repeated. Do not add anything that is not in the summaries, and do not comment.
+        - Aim for about one third of the length of the summaries.
+        """;
+
     private const string MessageSeparator = "\n\n";
 
     public async Task<Compaction> CompactAsync(
@@ -66,19 +87,20 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
         var counter = options.TokenCounter;
         var before = counter.CountTokens(history, chatOptions);
         var blocks = FindBlocks(history);
-        var summaries = new Dictionary<int, (Block Block, string Summary)>();
+        // What replaces the history, by the index of its first block: one block's summary, or a group's.
+        var parts = new SortedDictionary<int, Part>();
 
-        // Step 1: put back the summaries of blocks compressed in earlier requests.
-        foreach (var block in blocks)
+        // Step 1: put back the summaries of blocks compressed in earlier requests, then the groups merged before.
+        for (var i = 0; i < blocks.Count; i++)
         {
-            if (options.Store.Find(block.Id) is { } known)
+            if (options.Store.Find(blocks[i].Id) is { } known)
             {
-                summaries[block.Start] = (block, known.Summary);
+                parts[i] = Part.Of(i, blocks[i], known.Summary);
             }
         }
 
-        var reused = summaries.Count;
-        IReadOnlyList<ChatMessage> messages = reused == 0 ? history : Build(history, summaries);
+        var reused = parts.Count + ReuseGroups(blocks, parts);
+        IReadOnlyList<ChatMessage> messages = reused == 0 ? history : Build(history, parts);
         var tokens = reused == 0 ? before : counter.CountTokens(messages, chatOptions);
         if (tokens <= options.MaxContextTokens)
         {
@@ -92,13 +114,13 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
         var tried = new HashSet<int>();
         while (tokens > target)
         {
-            var batch = NextBatch(blocks, summaries, tried, tokens - target);
+            var batch = NextBatch(blocks, parts, tried, tokens - target);
             if (batch.Count == 0)
             {
                 break;
             }
 
-            var made = await CompressAllAsync(batch, cancellationToken).ConfigureAwait(false);
+            var made = await CompressAllAsync([.. batch.Select(i => blocks[i])], cancellationToken).ConfigureAwait(false);
             for (var i = 0; i < batch.Count; i++)
             {
                 if (made[i] is not { } compression)
@@ -107,32 +129,185 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
                 }
 
                 options.Store.Save(compression.Entry);
-                summaries[batch[i].Start] = (batch[i], compression.Entry.Summary);
+                parts[batch[i]] = Part.Of(batch[i], blocks[batch[i]], compression.Entry.Summary);
                 tokens -= compression.Saved;
                 compressed++;
             }
         }
 
-        messages = Build(history, summaries);
+        // Step 3: when every old block is summarized and the summaries still do not fit, merge groups of them into one
+        // summary each, oldest first, and groups of groups if needed.
+        if (tokens > target && options.MessageSummarizer is { } summarizer)
+        {
+            (tokens, var merged) = await MergeGroupsAsync(summarizer, blocks, parts, tokens, target, cancellationToken)
+                .ConfigureAwait(false);
+            compressed += merged;
+        }
+
+        messages = Build(history, parts);
         return new Compaction(messages, before, counter.CountTokens(messages, chatOptions), compressed, reused);
+    }
+
+    /// <summary>
+    /// What stands in the history for one or more blocks: the summary of block <paramref name="FirstBlock"/>, or of a
+    /// group of <paramref name="Blocks"/> blocks from it, which covers <paramref name="Count"/> messages from index
+    /// <paramref name="Start"/>.
+    /// </summary>
+    private sealed record Part(int FirstBlock, int Blocks, int Level, int Start, int Count, string Id, string Text)
+    {
+        public static Part Of(int index, Block block, string summary) =>
+            new(index, 1, 1, block.Start, block.Count, block.Id, summary);
+
+        public int End => Start + Count;
+    }
+
+    // Groups are fixed by position: at level 2, blocks 0 to 7, 8 to 15 and so on (with groups of 8). At level 3, eight
+    // level-2 groups. A group's id comes from its parts' text. So the same history always makes the same groups, and
+    // the start of the conversation stays the same for the prompt cache.
+    private int GroupBlocks(int level) => (int)Math.Pow(options.SummaryGroupSize, level - 1);
+
+    // The parts that make up group number index at a level, if they are all there, one level down, with no gap.
+    private List<Part>? Children(SortedDictionary<int, Part> parts, int level, int index)
+    {
+        var size = GroupBlocks(level - 1);
+        var first = index * GroupBlocks(level);
+        var children = new List<Part>(options.SummaryGroupSize);
+        for (var c = 0; c < options.SummaryGroupSize; c++)
+        {
+            if (!parts.TryGetValue(first + (c * size), out var child) || child.Level != level - 1 || child.Blocks != size
+                || (children.Count > 0 && children[^1].End != child.Start))
+            {
+                return null;
+            }
+
+            children.Add(child);
+        }
+
+        return children;
+    }
+
+    private static string GroupId(int level, List<Part> children) =>
+        "ctx-" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"group {level}\n" + string.Join("\n", children.Select(c => c.Text)))))[..8];
+
+    private static Part Group(int level, List<Part> children, string id, string text) =>
+        new(children[0].FirstBlock, children.Sum(c => c.Blocks), level, children[0].Start, children.Sum(c => c.Count), id, text);
+
+    private static void Replace(SortedDictionary<int, Part> parts, List<Part> children, Part group)
+    {
+        foreach (var child in children)
+        {
+            parts.Remove(child.FirstBlock);
+        }
+
+        parts[group.FirstBlock] = group;
+    }
+
+    // Groups merged in earlier requests, from level 2 up, so the history looks the same as last time.
+    private int ReuseGroups(List<Block> blocks, SortedDictionary<int, Part> parts)
+    {
+        var reused = 0;
+        for (var level = 2; GroupBlocks(level) <= blocks.Count; level++)
+        {
+            for (var index = 0; (index + 1) * GroupBlocks(level) <= blocks.Count; index++)
+            {
+                if (Children(parts, level, index) is { } children
+                    && options.Store.Find(GroupId(level, children)) is { } known)
+                {
+                    Replace(parts, children, Group(level, children, known.Id, known.Summary));
+                    reused++;
+                }
+            }
+        }
+
+        return reused;
+    }
+
+    private async Task<(int Tokens, int Merged)> MergeGroupsAsync(
+        IChatClient summarizer, List<Block> blocks, SortedDictionary<int, Part> parts, int tokens, int target,
+        CancellationToken cancellationToken)
+    {
+        var merged = 0;
+        for (var level = 2; tokens > target && GroupBlocks(level) <= blocks.Count; level++)
+        {
+            for (var index = 0; tokens > target && (index + 1) * GroupBlocks(level) <= blocks.Count; index++)
+            {
+                if (Children(parts, level, index) is not { } children)
+                {
+                    continue;
+                }
+
+                var id = GroupId(level, children);
+                if (await TryMergeAsync(summarizer, level, children, id, cancellationToken).ConfigureAwait(false) is not { } entry)
+                {
+                    continue;
+                }
+
+                options.Store.Save(entry);
+                var group = Group(level, children, id, entry.Summary);
+                tokens -= children.Sum(c => Tokens(c.Text)) - Tokens(group.Text);
+                Replace(parts, children, group);
+                merged++;
+            }
+        }
+
+        return (tokens, merged);
+    }
+
+    private async Task<CompressedResult?> TryMergeAsync(
+        IChatClient summarizer, int level, List<Part> children, string id, CancellationToken cancellationToken)
+    {
+        // Restoring a group gives the summaries it was made from, each with its own id, so the model can go down one
+        // more level, to the messages themselves.
+        var original = string.Join(MessageSeparator, children.Select(c => c.Text));
+        string written;
+        try
+        {
+            var chatOptions = options.MessageSummarizerOptions?.Clone() ?? new ChatOptions();
+            chatOptions.Instructions = MergeInstructions;
+            chatOptions.Tools = null;
+            var response = await summarizer.GetResponseAsync(
+                [new ChatMessage(ChatRole.User, "The summaries to merge, oldest first:\n\n" + original)],
+                chatOptions, cancellationToken).ConfigureAwait(false);
+            written = response.Text.Trim();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // The parts stay as they are. Nothing is lost, the history is only longer than the limit.
+            options.Metrics.SummaryFailed();
+            return null;
+        }
+
+        var messages = children.Sum(c => c.Count);
+        var summary = string.Create(CultureInfo.InvariantCulture,
+            $"[{id}] Summary of {messages} earlier messages, in {children.Count} parts. {ContextTools.RestoreName} with id \"{id}\" gives the summary of each part, with the id that gives its messages in full.\n")
+            + written;
+        if (written.Length == 0 || Tokens(summary) >= children.Sum(c => Tokens(c.Text)))
+        {
+            options.Metrics.SummaryFailed();
+            return null;
+        }
+
+        options.Metrics.Summarized();
+        return new CompressedResult(id, GroupSourceName, original, summary);
     }
 
     // The oldest blocks not compressed yet whose expected saving covers the excess. Without a summarizer the saving
     // is exact and only one block is taken at a time, as the stub costs nothing to make.
-    private List<Block> NextBatch(
-        List<Block> blocks, Dictionary<int, (Block Block, string Summary)> summaries, HashSet<int> tried, int excess)
+    private List<int> NextBatch(List<Block> blocks, SortedDictionary<int, Part> parts, HashSet<int> tried, int excess)
     {
-        var batch = new List<Block>();
+        var covered = parts.Values.SelectMany(part => Enumerable.Range(part.FirstBlock, part.Blocks)).ToHashSet();
+        var batch = new List<int>();
         var expected = 0.0;
-        foreach (var block in blocks)
+        for (var i = 0; i < blocks.Count; i++)
         {
-            if (summaries.ContainsKey(block.Start) || !tried.Add(block.Start))
+            if (covered.Contains(i) || !tried.Add(i))
             {
                 continue;
             }
 
-            batch.Add(block);
-            expected += options.MessageSummarizer is null ? excess : Tokens(block.Text) * ExpectedSummarySaving;
+            batch.Add(i);
+            expected += options.MessageSummarizer is null ? excess : Tokens(blocks[i].Text) * ExpectedSummarySaving;
             if (expected >= excess)
             {
                 break;
@@ -309,16 +484,17 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
 
     private static string FirstLine(string text) => text.ReplaceLineEndings("\n").Split('\n', 2)[0];
 
-    /// <summary>The history with every chosen block replaced by one user message holding its summary.</summary>
-    private static List<ChatMessage> Build(IReadOnlyList<ChatMessage> history, Dictionary<int, (Block Block, string Summary)> summaries)
+    /// <summary>The history with every part (a block's summary, or a group's) in place of the messages it covers.</summary>
+    private static List<ChatMessage> Build(IReadOnlyList<ChatMessage> history, SortedDictionary<int, Part> parts)
     {
+        var byStart = parts.Values.ToDictionary(part => part.Start);
         var messages = new List<ChatMessage>(history.Count);
         for (var i = 0; i < history.Count; i++)
         {
-            if (summaries.TryGetValue(i, out var replaced))
+            if (byStart.TryGetValue(i, out var part))
             {
-                messages.Add(new ChatMessage(ChatRole.User, replaced.Summary));
-                i += replaced.Block.Count - 1;
+                messages.Add(new ChatMessage(ChatRole.User, part.Text));
+                i += part.Count - 1;
                 continue;
             }
 

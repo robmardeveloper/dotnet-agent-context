@@ -271,4 +271,96 @@ public class ConversationCompressorTests
         Assert.True(result.NewlyCompressed > 0);
         Assert.All(result.Messages.Where(IsSummary), m => Assert.Contains("earlier messages compressed", m.Text, StringComparison.Ordinal));
     }
+
+    // Long summaries that do not fit even after every old block is summarized, and short merges marked with a word.
+    private static string LongSummaryOrMerge(string request) =>
+        request.StartsWith("The summaries to merge", StringComparison.Ordinal)
+            ? "- groupword " + request.Split('\n')[2][..14]
+            : FirstWords(request) + " " + new string('y', 600);
+
+    private static ContextManagementOptions TightOptions(FakeSummarizer summarizer)
+    {
+        var options = Options();
+        options.MaxContextTokens = 3_000;
+        options.CompressInBlocksOf = 500;
+        options.SummaryGroupSize = 4;
+        options.MessageSummarizer = summarizer;
+        return options;
+    }
+
+    [Fact]
+    public async Task Compact_SummariesDoNotFit_MergesGroupsOfThemAndEachLevelCanBeRestored()
+    {
+        var summarizer = new FakeSummarizer(LongSummaryOrMerge);
+        var options = TightOptions(summarizer);
+
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(200), null, TestContext.Current.CancellationToken);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var groups = result.Messages.Where(m => m.Text.Contains(" parts. ", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(groups);
+        // The first group stands for the first four blocks, sixteen messages, right after the system message.
+        Assert.Same(groups[0], result.Messages[1]);
+        Assert.Contains("Summary of 16 earlier messages, in 4 parts.", groups[0].Text, StringComparison.Ordinal);
+        Assert.Contains("groupword", groups[0].Text, StringComparison.Ordinal);
+
+        // Restoring the group gives the four summaries, each with its id, and those give the messages.
+        var groupId = groups[0].Text[1..13];
+        var parts = ContextTools.Restore(options, groupId);
+        Assert.Equal(4, parts.Split("Summary of 4 earlier messages.").Length - 1);
+        Assert.Contains("message 000", parts, StringComparison.Ordinal);
+        Assert.Contains("message 012", parts, StringComparison.Ordinal);
+        var blockId = parts[1..13];
+        var messages = ContextTools.Restore(options, blockId);
+        Assert.Contains("user: message 000", messages, StringComparison.Ordinal);
+        Assert.Contains("assistant: message 003", messages, StringComparison.Ordinal);
+
+        // Search looks in the blocks, not in the merged groups, which only repeat them.
+        Assert.StartsWith("No compressed result contains", ContextTools.Search(options, "groupword"), StringComparison.Ordinal);
+        Assert.DoesNotContain(ConversationCompressor.GroupSourceName, ContextTools.Search(options, ""), StringComparison.Ordinal);
+        Assert.Contains(summarizer.Requests, r => r.Options!.Instructions == ConversationCompressor.MergeInstructions);
+    }
+
+    [Fact]
+    public async Task Compact_SummariesDoNotFit_NextRequestReusesTheGroupsWithoutCallingTheModel()
+    {
+        var summarizer = new FakeSummarizer(LongSummaryOrMerge);
+        var options = TightOptions(summarizer);
+        var compressor = new ConversationCompressor(options);
+        var history = Chat(200);
+        var first = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+        var calls = summarizer.Requests.Count;
+
+        history.Add(new ChatMessage(ChatRole.User, "One more question."));
+        var second = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(calls, summarizer.Requests.Count);
+        Assert.Equal(0, second.NewlyCompressed);
+        var firstTexts = first.Messages.Select(m => (m.Role, m.Text)).ToList();
+        Assert.Equal(firstTexts, second.Messages.Select(m => (m.Role, m.Text)).Take(firstTexts.Count));
+    }
+
+    [Fact]
+    public async Task Compact_MergeFails_TheSummariesStayAndNothingIsLost()
+    {
+        var summarizer = new FakeSummarizer(request => request.StartsWith("The summaries to merge", StringComparison.Ordinal)
+            ? throw new HttpRequestException("rate limited")
+            : LongSummaryOrMerge(request));
+        var options = TightOptions(summarizer);
+
+        var result = await new ConversationCompressor(options).CompactAsync(Chat(200), null, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(result.Messages, m => m.Text.Contains(" parts. ", StringComparison.Ordinal));
+        Assert.All(options.Store.All(), r => Assert.Equal(ConversationCompressor.SourceName, r.ToolName));
+        Assert.True(result.Messages.Count(IsSummary) > 4);
+    }
+
+    [Fact]
+    public void Options_GroupSizeBelowTwo_IsRejected()
+    {
+        var options = Options();
+        options.SummaryGroupSize = 1;
+
+        Assert.Throws<ArgumentOutOfRangeException>(options.Validate);
+    }
 }
