@@ -289,3 +289,13 @@ The rehearsal of the previous run predicted $13.54 and the run cost $12.90.
 
 **What it does not show.** One model family, a Haiku judge, one benchmark. The reducer is tested with its default
 prompt. A tuned prompt might do better, and the README will say so.
+
+**Restart (same day).** The first launch stopped after one question, having spent $0.13. Two fixes, then a new
+rehearsal (no request over 48,000 tokens, $1.39 expected) and a restart from zero with a $3.85 cap, so the run stays
+within $4:
+
+- Microsoft's reducer sends its instructions as a system message after the conversation, and the Messages API
+  refused it there. The bench now moves system messages to the front for the reducer's calls. Same text.
+- The first request of each history went to 65,000 tokens. The token estimate assumes 4 characters per token until
+  the first response, and Claude's tokenizer gives about 2.9 on this text. The library now starts from a safe guess
+  (`EstimatingTokenCounter.DefaultInitialCorrection` = 1.4) that real usage replaces on the first response.

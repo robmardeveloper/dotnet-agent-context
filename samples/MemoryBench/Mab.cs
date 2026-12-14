@@ -138,7 +138,8 @@ internal static class Mab
                     {
                         (reduced, var calls, var cost) = await ReduceAsync(model, prices, question, reducerTarget, reducerThreshold);
                         reduction = (calls, cost);
-                        Console.WriteLine($"{context.Id} reduced to {reduced.Count} messages with {calls} summaries, ${cost:F4}");
+                        Console.WriteLine($"{context.Id} reduced to {reduced.Count} messages with {calls} summaries, ${cost:F4}. "
+                            + $"System messages at: {string.Join(",", reduced.Select((m, i) => (m, i)).Where(x => x.m.Role == ChatRole.System).Select(x => x.i))}");
                     }
 
                     var row = await Bench.AnswerAsync(model, modelId, question, variant, maxContext, counter, prices,
@@ -180,7 +181,7 @@ internal static class Mab
     internal static async Task<(List<ChatMessage> Messages, int Calls, double Cost)> ReduceAsync(
         IChatClient model, Prices prices, Question question, int target, int threshold)
     {
-        var tally = new UsageTally(model) { Pricer = prices.Of };
+        var tally = new UsageTally(new SystemFirstClient(model)) { Pricer = prices.Of };
 #pragma warning disable MEAI001 // Experimental in Microsoft.Extensions.AI.
         var reducer = new SummarizingChatReducer(tally, target, threshold);
 #pragma warning restore MEAI001
@@ -197,6 +198,23 @@ internal static class Mab
         }
 
         return (messages, tally.Calls, tally.CostUsd);
+    }
+}
+
+/// <summary>
+/// The reducer sends its instructions as a system message after the conversation. The Messages API takes a system
+/// message there only after a user message, so this moves system messages to the front, where they become the system
+/// prompt. The text sent is the same, only its place changes.
+/// </summary>
+internal sealed class SystemFirstClient(IChatClient inner) : DelegatingChatClient(inner)
+{
+    public override Task<ChatResponse> GetResponseAsync(
+        IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var list = messages.ToList();
+        return base.GetResponseAsync(
+            [.. list.Where(m => m.Role == ChatRole.System), .. list.Where(m => m.Role != ChatRole.System)],
+            options, cancellationToken);
     }
 }
 

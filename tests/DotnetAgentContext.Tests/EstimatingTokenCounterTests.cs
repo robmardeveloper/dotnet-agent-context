@@ -15,13 +15,13 @@ public class EstimatingTokenCounterTests
     [Fact]
     public void CountTokens_NoMessages_IsZero()
     {
-        Assert.Equal(0, new EstimatingTokenCounter().CountTokens([]));
+        Assert.Equal(0, new EstimatingTokenCounter(1).CountTokens([]));
     }
 
     [Fact]
     public void CountTokens_Text_IsAboutFourCharactersPerTokenPlusTheMessageOverhead()
     {
-        var tokens = new EstimatingTokenCounter().CountTokens([new ChatMessage(ChatRole.User, new string('a', 400))]);
+        var tokens = new EstimatingTokenCounter(1).CountTokens([new ChatMessage(ChatRole.User, new string('a', 400))]);
 
         Assert.Equal(100 + EstimatingTokenCounter.TokensPerMessage, tokens);
     }
@@ -29,7 +29,7 @@ public class EstimatingTokenCounterTests
     [Fact]
     public void CountTokens_ToolResults_AreCounted()
     {
-        var tokens = new EstimatingTokenCounter().CountTokens(Conversation);
+        var tokens = new EstimatingTokenCounter(1).CountTokens(Conversation);
 
         // The 4,000 character tool result alone is about 1,000 tokens.
         Assert.InRange(tokens, 1_000, 1_100);
@@ -40,13 +40,13 @@ public class EstimatingTokenCounterTests
     {
         var result = new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call-1", new { Passed = 10, Failed = 2 })]);
 
-        Assert.True(new EstimatingTokenCounter().CountTokens([result]) > EstimatingTokenCounter.TokensPerMessage);
+        Assert.True(new EstimatingTokenCounter(1).CountTokens([result]) > EstimatingTokenCounter.TokensPerMessage);
     }
 
     [Fact]
     public void CountTokens_InstructionsAndTools_AreCounted()
     {
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         var options = new ChatOptions
         {
             Instructions = new string('i', 400),
@@ -62,7 +62,7 @@ public class EstimatingTokenCounterTests
     [Fact]
     public void Observe_FirstResponse_SetsTheCorrection()
     {
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         var raw = counter.CountTokens(Conversation);
 
         counter.Observe(Conversation, null, raw * 2);
@@ -74,7 +74,7 @@ public class EstimatingTokenCounterTests
     [Fact]
     public void Observe_LaterResponses_AreAveragedIn()
     {
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         var raw = counter.CountTokens(Conversation);
 
         counter.Observe(Conversation, null, raw * 2);
@@ -86,7 +86,7 @@ public class EstimatingTokenCounterTests
     [Fact]
     public void Observe_AbsurdUsage_IsClamped()
     {
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
 
         counter.Observe(Conversation, null, 1_000_000_000);
 
@@ -98,11 +98,29 @@ public class EstimatingTokenCounterTests
     [InlineData(-5)]
     public void Observe_NoUsage_ChangesNothing(long actual)
     {
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
 
         counter.Observe(Conversation, null, actual);
         counter.Observe([], null, 500);
 
         Assert.Equal(1, counter.Correction);
     }
+
+    [Fact]
+    public void New_ByDefault_StartsFromTheSafeGuessUntilRealUsageArrives()
+    {
+        var counter = new EstimatingTokenCounter();
+        Assert.Equal(EstimatingTokenCounter.DefaultInitialCorrection, counter.Correction);
+
+        var message = new ChatMessage(ChatRole.User, new string('a', 4_000));
+        counter.Observe([message], null, 1_004);
+
+        Assert.Equal(1, counter.Correction, 2);
+    }
+
+    [Theory]
+    [InlineData(0.4)]
+    [InlineData(3.5)]
+    public void New_InitialCorrectionOutOfRange_IsRejected(double initial) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new EstimatingTokenCounter(initial));
 }

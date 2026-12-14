@@ -16,6 +16,8 @@ public class ConversationCompressorTests
         KeepRecentMessages = 4,
         MessageBlockCharacters = 4_000,
         MinToolResultTokens = 500,
+        // Four characters per token from the start, so the sizes below are easy to follow.
+        TokenCounter = new EstimatingTokenCounter(1),
     };
 
     /// <summary>A system message and then <paramref name="count"/> messages, user and assistant in turn.</summary>

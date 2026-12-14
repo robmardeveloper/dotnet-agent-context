@@ -28,11 +28,38 @@ public sealed class EstimatingTokenCounter : ITokenCounter
     /// <summary>How much each new observation moves the correction. The rest is the previous value.</summary>
     public const double LearningRate = 0.5;
 
+    /// <summary>
+    /// The correction used until the first response reports real usage. Tokenizers differ: some models take about 4
+    /// characters per token of English, Claude's current models about 3, or fewer. Starting from the denser one means
+    /// the first request may compress a little more than needed, but does not go over the limit. Real usage replaces
+    /// it on the first response.
+    /// </summary>
+    public const double DefaultInitialCorrection = 1.4;
+
     private readonly Lock gate = new();
-    private double correction = 1;
+    private double correction;
     private int observations;
 
-    /// <summary>The factor applied to the raw character estimate. Starts at 1 and moves with each observation.</summary>
+    /// <summary>Creates a counter that starts from <see cref="DefaultInitialCorrection"/>.</summary>
+    public EstimatingTokenCounter()
+        : this(DefaultInitialCorrection)
+    {
+    }
+
+    /// <summary>Creates a counter that starts from <paramref name="initialCorrection"/>, until real usage arrives.</summary>
+    /// <param name="initialCorrection">
+    /// The factor on the 4-characters-per-token estimate before the first response, between
+    /// <see cref="MinimumCorrection"/> and <see cref="MaximumCorrection"/>. 1 for models that take about 4 characters
+    /// per token.
+    /// </param>
+    public EstimatingTokenCounter(double initialCorrection)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(initialCorrection, MinimumCorrection);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(initialCorrection, MaximumCorrection);
+        correction = initialCorrection;
+    }
+
+    /// <summary>The factor applied to the raw character estimate. Starts at the initial correction and moves with each observation.</summary>
     public double Correction
     {
         get
@@ -64,7 +91,7 @@ public sealed class EstimatingTokenCounter : ITokenCounter
         var ratio = Math.Clamp(actualInputTokens / raw, MinimumCorrection, MaximumCorrection);
         lock (gate)
         {
-            // The first observation replaces the guess of 1. Later ones are averaged in, so one odd response only
+            // The first observation replaces the initial guess. Later ones are averaged in, so one odd response only
             // moves the estimate halfway.
             correction = observations == 0 ? ratio : ((1 - LearningRate) * correction) + (LearningRate * ratio);
             observations++;

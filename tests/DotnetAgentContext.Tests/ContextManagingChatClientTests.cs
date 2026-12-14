@@ -11,7 +11,7 @@ public class ContextManagingChatClientTests
     public async Task GetResponseAsync_ReportedUsage_CalibratesTheCounter()
     {
         using var fake = new FakeChatClient { InputTokens = _ => 208 };
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         await client.GetResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken);
@@ -25,7 +25,7 @@ public class ContextManagingChatClientTests
     public async Task GetStreamingResponseAsync_UsageInTheLastUpdate_CalibratesTheCounter()
     {
         using var fake = new FakeChatClient { InputTokens = _ => 208 };
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         var updates = await client.GetStreamingResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken)
@@ -39,7 +39,7 @@ public class ContextManagingChatClientTests
     public async Task GetResponseAsync_NoUsage_LeavesTheCounterAlone()
     {
         using var fake = new FakeChatClient();
-        var counter = new EstimatingTokenCounter();
+        var counter = new EstimatingTokenCounter(1);
         using var client = new ContextManagingChatClient(fake, new ContextManagementOptions { TokenCounter = counter, InjectTools = false });
 
         await client.GetResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken);
