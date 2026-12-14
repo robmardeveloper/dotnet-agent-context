@@ -299,3 +299,60 @@ within $4:
 - The first request of each history went to 65,000 tokens. The token estimate assumes 4 characters per token until
   the first response, and Claude's tokenizer gives about 2.9 on this text. The library now starts from a safe guess
   (`EstimatingTokenCounter.DefaultInitialCorrection` = 1.4) that real usage replaces on the first response.
+
+**Second restart (same day).** The reducer's system message at the front left the conversation ending with an assistant
+message, and the API refused that too, after one more `summary` question ($0.13). The bench now sends a system message
+that comes after the conversation has started as a user message in the same place, so the reducer's instructions stay
+last, as it writes them. The fake API now refuses both cases, as the real one does, and the rehearsal passed. Restart
+from zero with a $3.70 cap.
+
+## Results: inside the limit, and against Microsoft's reducer (2026-12-15)
+
+300 questions per variant, no errors. `summary` stayed inside the limit: its largest request was 47,674 tokens (median
+33,990), against the 48,000 allowed.
+
+| Variant | Right | Of `none` | Cost |
+|---|---|---|---|
+| `summary` (this library, inside the limit) | 137 / 300 | 101% | $0.91 |
+| `reducer` (Microsoft's `SummarizingChatReducer`) | 40 / 300 | 29% | $0.47 |
+| `none` (previous run, whole history, 540,000 tokens) | 136 / 300 | 100% | $9.84 |
+| `summary` (previous run, over the limit, about 108,000 tokens) | 164 / 300 | 121% | $3.06 |
+
+Paired comparisons on the same questions (McNemar exact test, ratio of right answers with a 95% bootstrap interval):
+
+- `summary` against `reducer`: 103 questions only `summary` got right, 6 only `reducer`. p < 0.001, ratio 3.42
+  (2.65 to 4.67).
+- `summary` against `none`: 44 against 43. p = 1, ratio 1.01 (0.88 to 1.15). The same accuracy at about a tenth of
+  the cost.
+- `summary` against the previous `summary`: 33 against 60. p = 0.007, ratio 0.84 (0.74 to 0.94).
+
+**Against the decision rule.**
+
+- At least 95% of `none` (129): met, 137.
+- Not significantly worse than the previous `summary`: not met. Staying inside the limit costs about one right answer
+  in six. The previous run sent twice as much summary text as the limit allowed, so it was not a fair setting. The
+  merged summaries are shorter and lose detail: the biggest drops are in questions about a single session
+  (single-session-user 39 to 28, single-session-assistant 22 to 13), the kind of fact a merge leaves out.
+- Against `reducer`: significantly better. The reducer keeps no originals, and its five-sentence summary folded about
+  40 times loses almost every fact from the early sessions. It mostly answers that it has no information.
+
+By question type (right / total):
+
+| Type | `summary` | `reducer` | `none` | previous `summary` |
+|---|---|---|---|---|
+| knowledge-update | 29/45 | 15/45 | 26/45 | 25/45 |
+| multi-session | 28/75 | 8/75 | 27/75 | 34/75 |
+| single-session-assistant | 13/30 | 2/30 | 17/30 | 22/30 |
+| single-session-preference | 10/30 | 6/30 | 8/30 | 9/30 |
+| single-session-user | 28/45 | 5/45 | 29/45 | 39/45 |
+| temporal-reasoning | 29/75 | 4/75 | 29/75 | 35/75 |
+
+The model searched in 89 of 300 questions (189 searches) and restored 16 times. Summaries: 514 calls for $0.63 in
+`summary`, 202 for $0.32 in `reducer`.
+
+**Spend.** $1.38 for this run, against $1.39 expected, plus $0.27 in the two stopped launches. $1.65 in all, within the
+$4 approved.
+
+**What it does not show.** One model family, a Haiku judge, one benchmark, five histories. The reducer ran with its
+default prompt and counts chosen to match the size `summary` sends. A tuned prompt or a larger window would likely do
+better. The loss against the previous `summary` points at the merge prompt as the next thing to improve.
