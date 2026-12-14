@@ -181,7 +181,7 @@ internal static class Mab
     internal static async Task<(List<ChatMessage> Messages, int Calls, double Cost)> ReduceAsync(
         IChatClient model, Prices prices, Question question, int target, int threshold)
     {
-        var tally = new UsageTally(new SystemFirstClient(model)) { Pricer = prices.Of };
+        var tally = new UsageTally(new SystemAsUserClient(model)) { Pricer = prices.Of };
 #pragma warning disable MEAI001 // Experimental in Microsoft.Extensions.AI.
         var reducer = new SummarizingChatReducer(tally, target, threshold);
 #pragma warning restore MEAI001
@@ -202,19 +202,28 @@ internal static class Mab
 }
 
 /// <summary>
-/// The reducer sends its instructions as a system message after the conversation. The Messages API takes a system
-/// message there only after a user message, so this moves system messages to the front, where they become the system
-/// prompt. The text sent is the same, only its place changes.
+/// The reducer sends its instructions as a system message after the conversation. The Messages API takes system text
+/// only at the front, and the conversation must end with a user message. So a system message that comes after the
+/// conversation has started is sent as a user message in the same place. The text and its order stay the same.
 /// </summary>
-internal sealed class SystemFirstClient(IChatClient inner) : DelegatingChatClient(inner)
+internal sealed class SystemAsUserClient(IChatClient inner) : DelegatingChatClient(inner)
 {
     public override Task<ChatResponse> GetResponseAsync(
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var list = messages.ToList();
-        return base.GetResponseAsync(
-            [.. list.Where(m => m.Role == ChatRole.System), .. list.Where(m => m.Role != ChatRole.System)],
-            options, cancellationToken);
+        var started = false;
+        var sent = new List<ChatMessage>();
+        foreach (var message in messages)
+        {
+            if (message.Role != ChatRole.System)
+            {
+                started = true;
+            }
+
+            sent.Add(started && message.Role == ChatRole.System ? new ChatMessage(ChatRole.User, message.Contents) : message);
+        }
+
+        return base.GetResponseAsync(sent, options, cancellationToken);
     }
 }
 
@@ -332,6 +341,20 @@ internal sealed class FakeAnthropicHandler : HttpMessageHandler
 
         var system = SystemText(body);
         var messages = (JsonArray)body["messages"]!;
+
+        // The same request rules as the real API, so a rehearsal fails where a paid run would.
+        for (var i = 0; i < messages.Count; i++)
+        {
+            if ((string?)messages[i]!["role"] == "system" && (i == 0 || (string?)messages[i - 1]!["role"] != "user"))
+            {
+                return BadRequest($"messages.{i}: role 'system' must follow a 'user' message");
+            }
+        }
+
+        if ((string?)messages[^1]!["role"] != "user")
+        {
+            return BadRequest("This model does not support assistant message prefill. The conversation must end with a user message.");
+        }
         string content, stop;
         long output;
         if (system.Contains("You summarize a part of a conversation", StringComparison.Ordinal))
@@ -375,6 +398,18 @@ internal sealed class FakeAnthropicHandler : HttpMessageHandler
         var json = $$"""{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-5-5","content":{{content}},"stop_reason":"{{stop}}","stop_sequence":null,"usage":{{usage}}}""";
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
+
+    private static HttpResponseMessage BadRequest(string message) =>
+        new(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(
+                new JsonObject
+                {
+                    ["type"] = "error",
+                    ["error"] = new JsonObject { ["type"] = "invalid_request_error", ["message"] = message },
+                }.ToJsonString(),
+                Encoding.UTF8, "application/json"),
+        };
 
     private (long Read, long Written) Cache(List<string> blocks, List<long> tokens, List<int> breakpoints)
     {
