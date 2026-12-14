@@ -69,10 +69,10 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     }
 
     private async Task<(IReadOnlyList<ChatMessage> History, ChatOptions? Options)> PrepareAsync(
-        IEnumerable<ChatMessage> messages, ChatOptions? chatOptions, CancellationToken cancellationToken)
+        IEnumerable<ChatMessage> history, ChatOptions? chatOptions, CancellationToken cancellationToken)
     {
         chatOptions = WithContextTools(chatOptions);
-        var compaction = compressor.Compact(Materialize(messages), chatOptions);
+        var compaction = compressor.Compact(Materialize(history), chatOptions);
         if (conversationCompressor is not null)
         {
             // Tool results first: they are usually the biggest items and the cheapest to read back.
@@ -83,7 +83,8 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         }
 
         this.options.Metrics.Compacted(compaction);
-        return (compaction.Messages, chatOptions);
+        var messages = Recall.Add(this.options, compaction.Messages, chatOptions, compaction.TokensAfter);
+        return (messages, chatOptions);
     }
 
     // The caller's options are copied, never changed. Tools already there are not added twice.

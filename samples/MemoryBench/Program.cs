@@ -190,6 +190,9 @@ namespace MemoryBench
 
         /// <summary>Microsoft's SummarizingChatReducer, as it ships, with a history it has reduced turn by turn.</summary>
         Reducer,
+
+        /// <summary>Summary, and each question also gets the lines a search of the compressed text finds for it.</summary>
+        Recall,
     }
 
     /// <summary>One row of the results: one question answered with one variant, and its grade.</summary>
@@ -252,6 +255,9 @@ namespace MemoryBench
         public const int MaxSummaryTokens = 2_048;
 
         public const int MaxToolRounds = 8;
+
+        /// <summary>Lines the Recall variant adds to each question: 20 of at most 240 characters, about 1,600 tokens.</summary>
+        public const int RecallLines = 20;
 
         public static ContextManagementOptions ContextOptions(
             int maxContext, EstimatingTokenCounter? counter = null, IChatClient? summarizer = null, string modelId = "claude-haiku-5-5") => new()
@@ -368,7 +374,8 @@ namespace MemoryBench
             var tally = new UsageTally(model) { Pricer = prices.Of };
             // The summaries go through a tally of their own, so their cost is known apart from the answer's.
             var summaryTally = new UsageTally(model) { Pricer = prices.Of };
-            var context = ContextOptions(maxContext, counter, variant == Variant.Summary ? summaryTally : null, modelId);
+            var context = ContextOptions(maxContext, counter, variant is Variant.Summary or Variant.Recall ? summaryTally : null, modelId);
+            context.RecallLines = variant == Variant.Recall ? RecallLines : 0;
             if (store is not null)
             {
                 context.Store = store;
@@ -429,7 +436,7 @@ namespace MemoryBench
             var builder = new ChatClientBuilder(model);
             builder = variant switch
             {
-                Variant.Context or Variant.Summary => builder
+                Variant.Context or Variant.Summary or Variant.Recall => builder
                     .UseFunctionInvocation(configure: invoker =>
                     {
                         invoker.MaximumIterationsPerRequest = MaxToolRounds;
@@ -450,7 +457,7 @@ namespace MemoryBench
                     Variant.Summary => Instructions + "\n" + SummaryVariantInstructions,
                     _ => Instructions,
                 },
-                RawRepresentationFactory = _ => variant is Variant.Context or Variant.Summary
+                RawRepresentationFactory = _ => variant is Variant.Context or Variant.Summary or Variant.Recall
                     ? new MessageCreateParams
                     {
                         Model = modelId, MaxTokens = MaxOutputTokens, Messages = [],

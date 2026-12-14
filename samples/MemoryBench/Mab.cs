@@ -143,7 +143,7 @@ internal static class Mab
                     }
 
                     var row = await Bench.AnswerAsync(model, modelId, question, variant, maxContext, counter, prices,
-                        variant == Variant.Summary ? store : null,
+                        variant is Variant.Summary or Variant.Recall ? store : null,
                         variant == Variant.Reducer ? reduced : null) with { Context = context.Id };
                     if (variant == Variant.Reducer && reduction is { } made)
                     {

@@ -71,6 +71,14 @@ public sealed class ContextManagementOptions
     /// </summary>
     public int MaxParallelSummaries { get; set; } = 4;
 
+    /// <summary>
+    /// Once something has been compressed, each request searches it for the words of the user's last message and adds
+    /// up to this many matching lines to that message, each with the id <c>context_restore</c> reads in full. The
+    /// model then sees what was compressed about the question without having to decide to search. Lines are dropped
+    /// when they would take the request over <see cref="MaxContextTokens"/>. 0 turns it off. Default 0.
+    /// </summary>
+    public int RecallLines { get; set; }
+
     /// <summary>How tokens are counted. By default a character estimate that corrects itself with real usage.</summary>
     public ITokenCounter TokenCounter { get; set; } = new EstimatingTokenCounter();
 
@@ -107,6 +115,7 @@ public sealed class ContextManagementOptions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MessageBlockCharacters);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxParallelSummaries);
         ArgumentOutOfRangeException.ThrowIfLessThan(SummaryGroupSize, 2);
+        ArgumentOutOfRangeException.ThrowIfNegative(RecallLines);
         ArgumentNullException.ThrowIfNull(TokenCounter);
         ArgumentNullException.ThrowIfNull(Store);
         ArgumentNullException.ThrowIfNull(Metrics);
