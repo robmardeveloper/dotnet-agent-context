@@ -182,3 +182,47 @@ five times the short-prompt prices. Every `none` request here is about 166,000 t
   reported as $1.06), pilot $0.17, the 46 questions $1.69, the stopped run $2.12 (reported $0.92). About $8.40 on
   LongMemEval, against about $3.85 reported.
 - MemoryBench must price each request by its own prompt size before any further paid run.
+
+## Plan for the long conversation: MemoryAgentBench (written 2026-12-14, before the run)
+
+Why: in LongMemEval every question has its own history of about 166,000 tokens, so the summaries of a history serve one
+question. That is not how the library is meant to be used. MemoryAgentBench (MIT licence, HF `ai-hyz/MemoryAgentBench`)
+joins LongMemEval histories into 5 long conversations and asks 60 questions about each one, as in a long chat where
+summaries made once serve every later question. It is also the benchmark published results use for long-context
+models and memory systems.
+
+- Data: the 5 rows of the Accurate_Retrieval split with source `longmemeval_s*`, turned into one file by
+  `bench/memory/mab-convert.py`. 107 to 116 sessions and about 1.55 million characters per history, about 520,000 to
+  560,000 Claude Haiku tokens (2.94 characters per token, measured on our `none` runs). 300 questions, 13 abstention.
+- Variants: `none` (the whole history, which fits Claude Haiku 5.5's 1 million token window) and `summary` (the library
+  with the same settings as LongMemEval: limit 48,000, blocks of 16,000 characters, the last 10 messages kept).
+- Questions are independent, as in MemoryAgentBench: each one gets the history and its question alone.
+- One store per history for `summary`: its summaries are written on the first question and reused by the other 59.
+- Prompt cache on both sides: a breakpoint on the last message before the question (`CacheBreakpointHandler`), so
+  every question after the first reads the history from the cache. Order per question: `summary`, then `none`, so the
+  first `summary` question, which writes all the summaries and takes minutes, never lets `none`'s cache expire.
+- Every request is priced on its own with the long-prompt tier (over 100,000 tokens, five times). Both variants are
+  over 100,000 tokens here: `none` about 540,000, `summary` about 140,000, because summaries come out at about a
+  quarter of the text, not the eighth they aim at. That is over the 48,000 limit. The library sends what is left
+  when everything old is summarized, and the report will give the real sizes.
+
+Rehearsal with no API call (`mab --dry-run yes`): a stand-in for the API answers, with summaries a quarter of each
+block, a search in 36% of the `summary` questions (as in the 50 LongMemEval questions) and a simulated prompt cache
+under the API's rules. All 600 answers ran with no error. Results:
+
+| | `none` | `summary` |
+| --- | --- | --- |
+| Cost of the 300 answers | $9.57 | $3.96, of which $0.60 writing summaries |
+| Share of input read from the cache | 98% | 99% |
+| Largest request | 562,000 tokens | 148,000 tokens |
+| Summaries per history | - | 88 to 96, written once |
+
+- Expected cost: $13.54, judge included. The program stops at a budget of $16, which covers caches that expire
+  between questions, longer answers and more searches than the rehearsal.
+- Targets: `summary` keeps at least 95% of `none`'s right answers, and costs less over the whole conversation. Cache
+  reads must confirm that each history and its summaries are paid in full only once.
+- Reported after: right answers out of 300 for each, by question type and by history, the paired comparison with the
+  exact McNemar test, refusals, request sizes, cost with summaries apart.
+- Not comparable one to one with published MemoryAgentBench scores: their judge is GPT-4o, ours is Claude Haiku 5.5.
+- Known limits: one model family. The data seems built from the original LongMemEval, not the cleaned release, and
+  some sessions are dated after the date of some questions.

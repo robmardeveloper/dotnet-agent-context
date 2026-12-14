@@ -19,6 +19,9 @@ param(
     [Parameter(Mandatory)] [double] $CacheReadPerMTok,
     [Parameter(Mandatory)] [double] $CacheWritePerMTok,
     [Parameter(Mandatory)] [double] $OutputPerMTok,
+    # Prompts over this many tokens pay every price times LongPriceFactor (Claude Haiku 5.5: over 100,000, five times).
+    [Parameter(Mandatory)] [long] $LongPromptFrom,
+    [Parameter(Mandatory)] [double] $LongPriceFactor,
     [Parameter(Mandatory)] [double] $BudgetUsd,
     [string] $LearnFrom = '',
     [string] $KeyFile ='C:\kit-secrets\api-key.txt'
@@ -33,4 +36,5 @@ $learn = if ($LearnFrom) { @('--learn-from', $LearnFrom) } else { @() }
 dotnet run --project $project -c Release -- run --data $Data --ids $Ids --out $Out --variants $Variants `
     --model $Model --max-context $MaxContextTokens --budget $BudgetUsd.ToString($inv) `
     --input-per-mtok $InputPerMTok.ToString($inv) --cache-read-per-mtok $CacheReadPerMTok.ToString($inv) `
-    --cache-write-per-mtok $CacheWritePerMTok.ToString($inv) --output-per-mtok $OutputPerMTok.ToString($inv) @learn
+    --cache-write-per-mtok $CacheWritePerMTok.ToString($inv) --output-per-mtok $OutputPerMTok.ToString($inv) `
+    --long-prompt-from $LongPromptFrom --long-price-factor $LongPriceFactor.ToString($inv) @learn

@@ -14,8 +14,11 @@ using MemoryBench;
 //   MemoryBench estimate --data <file> --ids <ids.txt> [--max-context 20000]
 //   MemoryBench run      --data <file> --ids <ids.txt> --out <results.jsonl> --budget <usd>
 //                        --input-per-mtok <usd> --cache-read-per-mtok <usd> --cache-write-per-mtok <usd> --output-per-mtok <usd>
+//                        --long-prompt-from <tokens> --long-price-factor <x>
 //                        [--variants none,truncate,context,summary] [--max-context 20000] [--model claude-haiku-5-5]
 //                        [--learn-from <earlier results.jsonl>]
+//   MemoryBench mab      --data <mab-lme.json> --out <results.jsonl> --budget <usd> (the same prices)
+//                        [--variants summary,none] [--contexts mab-17,...] [--per-context 60] [--dry-run yes]
 //   MemoryBench prefix   --data <file> --ids <ids.txt> [--variant context|summary]   (no API call)
 //   MemoryBench capture  --data <file> --ids <ids.txt> --out <folder> [--forward yes]
 //
@@ -161,6 +164,9 @@ switch (args[0])
     case "run":
         return await Bench.RunAsync(arguments, data, maxContext);
 
+    case "mab":
+        return await Mab.RunAsync(arguments, data, maxContext);
+
     default:
         Console.Error.WriteLine($"Unknown command \"{args[0]}\".");
         return 2;
@@ -206,7 +212,8 @@ namespace MemoryBench
         double Seconds,
         double EstimateCorrection,
         int SummaryCalls = 0,
-        double SummaryCostUsd = 0);
+        double SummaryCostUsd = 0,
+        string? Context = null);
 
     internal static class Bench
     {
@@ -270,8 +277,7 @@ namespace MemoryBench
         {
             var output = arguments.Required("out");
             var budget = Price(arguments, "budget");
-            var prices = (In: Price(arguments, "input-per-mtok"), Read: Price(arguments, "cache-read-per-mtok"),
-                Write: Price(arguments, "cache-write-per-mtok"), Out: Price(arguments, "output-per-mtok"));
+            var prices = Prices.From(arguments);
             var variants = (arguments.Optional("variants") ?? "none,truncate,context,summary").Split(',')
                 .Select(v => Enum.Parse<Variant>(v, ignoreCase: true)).ToList();
             var modelId = arguments.Optional("model") ?? "claude-haiku-5-5";
@@ -345,16 +351,22 @@ namespace MemoryBench
             return 0;
         }
 
-        private static async Task<Row> AnswerAsync(
+        // With a store, the summaries made for earlier questions on the same history are reused.
+        internal static async Task<Row> AnswerAsync(
             IChatClient model, string modelId, Question question, Variant variant, int maxContext,
-            EstimatingTokenCounter counter, (double In, double Read, double Write, double Out) prices)
+            EstimatingTokenCounter counter, Prices prices, IContextStore? store = null)
         {
             var started = DateTime.UtcNow;
             var correction = counter.Correction;
-            var tally = new UsageTally(model);
+            // Priced call by call: a request over the long-prompt threshold pays the higher tier on its own.
+            var tally = new UsageTally(model) { Pricer = prices.Of };
             // The summaries go through a tally of their own, so their cost is known apart from the answer's.
-            var summaryTally = new UsageTally(model);
+            var summaryTally = new UsageTally(model) { Pricer = prices.Of };
             var context = ContextOptions(maxContext, counter, variant == Variant.Summary ? summaryTally : null, modelId);
+            if (store is not null)
+            {
+                context.Store = store;
+            }
             var (client, options) = Build(tally, modelId, variant, context, maxContext);
             ChatResponse? response = null;
             string? error = null;
@@ -378,10 +390,8 @@ namespace MemoryBench
             }
 
             var answer = response?.Text ?? "";
-            var summaryCost = Cost(summaryTally.InputTokens, summaryTally.CachedInputTokens, summaryTally.CacheWriteTokens,
-                summaryTally.OutputTokens, prices);
-            var cost = Cost(tally.InputTokens, tally.CachedInputTokens, tally.CacheWriteTokens, tally.OutputTokens, prices)
-                + summaryCost;
+            var summaryCost = summaryTally.CostUsd;
+            var cost = tally.CostUsd + summaryCost;
 
             var judgeOptions = new ChatOptions
             {
@@ -394,7 +404,7 @@ namespace MemoryBench
             var (correct, judgeUsage) = error is null
                 ? await Judge.GradeAsync(model, judgeOptions, question, answer, CancellationToken.None)
                 : (false, null);
-            var judgeCost = Cost(judgeUsage?.InputTokenCount ?? 0, 0, 0, judgeUsage?.OutputTokenCount ?? 0, prices);
+            var judgeCost = prices.Of(judgeUsage);
 
             var calls = response?.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().ToList() ?? [];
             return new Row(
@@ -458,10 +468,6 @@ namespace MemoryBench
                 await client.GetResponseAsync(question.ToMessages(), options);
             }
         }
-
-        // The input count is the whole prompt: cache reads and writes are part of it.
-        private static double Cost(long input, long cached, long written, long output, (double In, double Read, double Write, double Out) p) =>
-            (((input - cached - written) * p.In) + (cached * p.Read) + (written * p.Write) + (output * p.Out)) / 1e6;
 
         private static double Price(Arguments arguments, string name) =>
             double.Parse(arguments.Required(name), CultureInfo.InvariantCulture);

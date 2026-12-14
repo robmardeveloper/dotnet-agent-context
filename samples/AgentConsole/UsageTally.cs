@@ -26,6 +26,15 @@ internal sealed class UsageTally(IChatClient innerClient) : DelegatingChatClient
 
     public long LargestInput { get; private set; }
 
+    /// <summary>
+    /// Prices one call from its usage, when set. Some prices depend on the size of each request (Claude Haiku 5.5 charges
+    /// more for prompts over 100,000 tokens), so the cost must be added call by call, not worked out from the totals.
+    /// </summary>
+    public Func<UsageDetails, double>? Pricer { get; init; }
+
+    /// <summary>The cost of every call so far, priced one by one with <see cref="Pricer"/>. Zero without one.</summary>
+    public double CostUsd { get; private set; }
+
     /// <summary>One line per call: what was sent, by kind, in characters, and the input tokens it cost.</summary>
     public List<CallShape> Shapes { get; } = [];
 
@@ -109,6 +118,7 @@ internal sealed class UsageTally(IChatClient innerClient) : DelegatingChatClient
             CacheWriteTokens += usage.AdditionalCounts?.GetValueOrDefault(CacheWriteKey) ?? 0;
             OutputTokens += usage.OutputTokenCount ?? 0;
             LargestInput = Math.Max(LargestInput, input);
+            CostUsd += Pricer?.Invoke(usage) ?? 0;
         }
     }
 }
