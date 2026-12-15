@@ -556,3 +556,68 @@ should set `MaxContextTokens` a little below it, or plug in an exact `ITokenCoun
 
 Against the whole history (`none`, 136 of 300): 164 against 136, 63 questions only `recall` right and 35 only `none`,
 p = 0.006, ratio 1.21 (1.06 to 1.38), at a sixth of the cost.
+
+## Plan: another model family, OpenAI's gpt-6-luna (written 2026-12-15, before the run)
+
+Why: every result so far comes from one model family, Claude Haiku 5.5, which also wrote the summaries. A gain that
+only holds for one family says less about the library than about that model. gpt-6-luna is OpenAI's small model, at the
+same short-prompt prices as Claude Haiku 5.5, so it is the fair counterpart.
+
+**What is measured.** The 300 MemoryAgentBench questions, with the same three variants as the Claude Haiku runs and the
+same settings (limit 48,000, blocks of 16,000 characters, the last 10 messages kept, 20 recalled lines, output up to
+1,024 tokens):
+
+- `none`: the whole history, about 530,000 tokens, inside gpt-6-luna's 1.05 million token window.
+- `summary`: this library, with gpt-6-luna writing the summaries.
+- `recall`: the same with `RecallLines = 20`, sharing `summary`'s store, so each history is summarized once.
+
+The judge stays Claude Haiku 5.5 with the same prompts, so the scores can be set beside the Claude Haiku runs. The 200
+held-out questions are not repeated: they already showed that recall was not tuned to the 300.
+
+**Prices** (OpenAI pricing page, read 2026-12-15, Standard tier, per million tokens): input $0.10, cache read $0.01,
+cache write $0.125 (1.25 times input, 30-minute lifetime), output $0.50. A request over 272,000 input tokens pays
+$0.20 input, $0.02 cache read, $0.25 cache write and $0.75 output. The page does not say whether the long rate covers
+the whole request or only the tokens above 272,000. The run prices the whole request at the long rate, the higher of
+the two readings. Only `none` reaches it.
+
+**Changes to the bench, with no change to the library:**
+
+1. A `--provider openai` option. The answering model and the summaries go through Microsoft's
+   `Microsoft.Extensions.AI.OpenAI` package, with the key read from `C:\kit-secrets\openai-key.txt` into the process
+   only. The judge keeps its own Anthropic client.
+2. Prices with separate long-prompt factors for input and output (2 and 1.5 here). Today one factor covers both.
+3. Reasoning set to its lowest setting, as thinking was off for Claude Haiku. Reasoning tokens are billed as output,
+   so the report will give them apart.
+4. Prompt caching is on by default at OpenAI, with the breakpoint at the end of the last message. Whether a request
+   reads the history written by the question before is checked in the pilot, from the cached tokens the API reports,
+   and a breakpoint before the question is set explicitly if the API needs it.
+
+**Pilot first, then the run.** 3 questions of one history with all three variants, about $0.30, to check that answers,
+summaries, cache reads and usage come back as expected and that the cost per question matches the estimate below. If
+the pilot's cost per question is more than 30% above it, the run stops there and the plan is revised.
+
+**Estimated cost**, from the tokens the Claude Haiku runs used at these prices:
+
+| Part | Cost |
+|---|---|
+| `summary`, 300 answers and the summaries | about $1.55 |
+| `recall`, 300 answers | about $0.90 |
+| `none`, 300 answers (long rate) | about $3.90 |
+| Judge (Claude Haiku) | about $0.03 |
+| Pilot | about $0.30 |
+| **Total** | **about $6.70** |
+
+Each provider counts tokens its own way, so the real cost may move by 20 to 30%. The program stops at a budget of $10,
+and the key itself has a hard limit of $15 a month at OpenAI.
+
+**Targets and predictions, written now:**
+
+- `summary` keeps at least 95% of `none`'s right answers. Prediction: met, as with Claude Haiku.
+- `recall` is significantly better than `summary` (McNemar, p < 0.05). Prediction: met, with a smaller ratio than
+  Claude Haiku's 1.20, about 1.10 to 1.15, because a different model reads the recalled lines differently.
+- `recall` costs less than a third of `none`. Prediction: about a quarter, a smaller gap than with Claude Haiku
+  because OpenAI's long-prompt rate is 2 times, not 5.
+- If `recall` is not better than `summary` here, the README will say that the gain was shown on one model family only.
+
+Reported after: right answers out of 300 for each variant, the paired comparisons with the exact McNemar test and the
+bootstrap ratio, results by question type, request sizes, cache reads, reasoning tokens and cost.
