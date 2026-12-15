@@ -454,7 +454,7 @@ namespace MemoryBench
                 Instructions = variant switch
                 {
                     Variant.Context => Instructions + "\n" + ContextInstructions,
-                    Variant.Summary => Instructions + "\n" + SummaryVariantInstructions,
+                    Variant.Summary or Variant.Recall => Instructions + "\n" + SummaryVariantInstructions,
                     _ => Instructions,
                 },
                 RawRepresentationFactory = _ => variant is Variant.Context or Variant.Summary or Variant.Recall

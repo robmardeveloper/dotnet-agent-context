@@ -490,3 +490,37 @@ the 48,000 limit (0.2%). The library counts tokens with an estimate from charact
 usage the model reports, so it can miss by a little. The largest `recall` request was 47,928. In the earlier runs no
 request went over. Who needs a hard limit should set `MaxContextTokens` a little below it, or plug in an exact
 `ITokenCounter`. The README says so.
+
+## Correction: recall ran without the search instruction (2026-12-15)
+
+Found while writing the README, after both recall runs. The plan said `recall` was `summary` with `RecallLines = 20`
+and the same prompts. It was not: in `MemoryBench`, only `summary` got `SummaryVariantInstructions` (answer from the
+summaries, search before saying you do not know). `recall` got the base instructions alone, as `none` does. The
+mistake was in commit 71cc9b6 and is fixed in the next one.
+
+So both comparisons above, 162 against 137 and 129 against 98, changed two things at once: the recalled lines were
+added and the search instruction was taken away. They show that this configuration (recalled lines, no instruction)
+beats `summary` with the instruction. They do not show how much of that comes from the lines. It also explains part of
+why the model searched less with `recall` (13 questions against 89).
+
+## Plan: recall with the search instruction (written 2026-12-15, before the run)
+
+**Why.** The correction above leaves the two recall results without a clean reading. This run measures `recall` as the
+plan described it: `summary` plus the recalled lines, with the same instructions. Nothing else changes.
+
+**What runs.** `recall` only, on the 300 MemoryAgentBench questions and on the 200 held-out ones, with the same
+summaries, model, judge, limit (48,000) and settings as the runs above. `summary` and the first `recall` are not run
+again: at temperature 0 they would give almost the same answers, and their files are kept. The held-out questions are
+no longer unseen, but nothing in this change was chosen by looking at them: it only restores what the plan said.
+
+**Rehearsal, with no API call.** 500 answers with no error, largest request 37,864 tokens. Estimated cost $1.04 for the
+300 and $0.69 for the 200, $1.73 in all. The last rehearsals were within 11% of the real cost. Budget cap: $3.
+
+**Decision rule.** Paired, two-sided McNemar test, on each set and on the 500 together:
+
+- Against `summary` (137 of 300, 98 of 200). Significantly better: recall is confirmed as a gain on its own, and the
+  README recommends it with these numbers. Better but not significant: the README gives the numbers and says so.
+  Equal or worse: the earlier gain came from dropping the instruction, not from the lines, and the README says that.
+- Against the first `recall` (162 of 300, 129 of 200). This says whether the instruction helps once the lines are
+  there. If it is significantly worse, the README says that with recall the instruction should be left out, and shows
+  both. Otherwise the README uses this run, since it is the configuration the plan described.
