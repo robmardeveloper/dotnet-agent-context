@@ -6,8 +6,8 @@ An agent that reads files and runs tests fills its context with long tool result
 results with a short summary and keeps the full text aside. If the model needs the detail again, it asks for it
 with a tool. Nothing is lost for good.
 
-It is one line in an `IChatClient` pipeline. It was measured against the simple alternative on real coding tasks,
-and on long chat histories from LongMemEval. The results, good and bad, are below.
+It is one line in an `IChatClient` pipeline. It was measured against the simple alternatives on real coding tasks,
+and on long conversations from MemoryAgentBench and LongMemEval. The results, good and bad, are below.
 
 ## Where the idea comes from
 
@@ -19,13 +19,14 @@ What this project adds:
 
 - **It runs inside a .NET application,** as a `DelegatingChatClient`. billion-context is a proxy in front of
   terminal agents.
-- **It is measured on coding tasks.** billion-context was measured on long conversation benchmarks (LongMemEval
-  and others), not on an agent that writes code. The two measurements answer different questions and their
-  numbers cannot be compared. A small LongMemEval run is included too, with its own grader, so those numbers
-  compare the variants with each other, not with billion-context's.
+- **It is measured on coding tasks** as well as on long conversations. billion-context was measured on long
+  conversation benchmarks, not on an agent that writes code. The long conversation runs here use their own judge
+  model, so they compare the variants with each other, not with billion-context's numbers.
+- **Recall.** Before each answer, the library can search what was compressed for the words of the question and put
+  the best lines in front of the model, so it does not have to decide to search.
 
 Context compression is not new. What is new here is having it as a .NET library that knows about tokens, tools and
-caching, and measuring it on coding tasks.
+caching, and measuring it on coding tasks and long conversations.
 
 ## How to use it
 
@@ -50,9 +51,21 @@ The other way round it would only see the first call of each turn. A test checks
 `context.Tools` are the two tools the model uses to get things back. The context layer adds them to every
 request, and the tool loop has to know them to run them.
 
-For long chats, `CompressOldMessages = true` also compresses old user and assistant messages, in blocks of about
-16,000 characters, and never the last `KeepRecentMessages` (20 by default). Tell the model in its instructions that
-old messages are compressed and that it should search them before answering (see the LongMemEval results for why).
+For long chats, compress old messages too, have a model summarize them and turn recall on:
+
+```csharp
+var context = new ContextManagementOptions
+{
+    MaxContextTokens = 48_000,
+    CompressOldMessages = true,      // old user and assistant messages, in blocks of about 16,000 characters
+    MessageSummarizer = model,       // a small, cheap model is enough. Without it, a block becomes a short stub
+    RecallLines = 20,                // before each answer, add the 20 stored lines that best match the question
+};
+```
+
+The last `KeepRecentMessages` (20 by default) are never compressed. Tell the model in its instructions that older
+messages are summaries and that it should search before saying it does not know. The long conversation results below
+show what each of these settings is worth.
 
 ## How it works
 
@@ -74,7 +87,15 @@ old messages are compressed and that it should search them before answering (see
    - `context_search(query)` finds lines in everything that was compressed.
 4. **Keep the cache.** Providers bill a repeated prefix at a tenth of the price. A summary is always the same for
    the same result, and it compresses in blocks, so the prefix changes once per block and not on every turn.
-5. **Metrics.** OpenTelemetry counters and histograms under the meter `DotnetAgentContext`: tokens before and after,
+5. **Old messages, with `CompressOldMessages`.** Old user and assistant messages are compressed in blocks of about
+   16,000 characters. With a `MessageSummarizer`, a model writes a summary of each block once, and it is stored and
+   reused on every later turn. When the summaries no longer fit in the limit, the oldest are merged in groups of 8.
+   The original messages stay in the store, so search and restore still reach them.
+6. **Recall, with `RecallLines`.** Before each call, the library searches the stored originals for the words of the
+   last user message (BM25 ranking with light stemming) and adds the best lines to that message, each with the id of
+   its block. The model gets the exact words without having to decide to search, and can restore the block behind a
+   line if it needs more.
+7. **Metrics.** OpenTelemetry counters and histograms under the meter `DotnetAgentContext`: tokens before and after,
    tokens saved, compressions, restores and searches.
 
 ## The measurement
@@ -148,30 +169,64 @@ The sample is small: 3 runs per task and variant. The tables give totals and ran
 proof. The predictions were written before the runs, in [docs/measurement-plan.md](docs/measurement-plan.md),
 with what turned out right and wrong. The runs in these tables cost $0.88 in total.
 
-### Long chat histories (LongMemEval)
+### Long conversations (MemoryAgentBench)
 
-The same three variants on 50 questions from LongMemEval (the cleaned `_s` set), each with a chat history of about
-50 sessions and 167,000 tokens, and one question about something said in it. Same model, same 20,000 token limit.
-`context` compresses old messages (`CompressOldMessages`). A model grades each answer with prompts that follow the
-official LongMemEval grader. The plan, the checks done before the run and the full results are in
-[docs/memory-plan.md](docs/memory-plan.md).
+[MemoryAgentBench](https://huggingface.co/datasets/ai-hyz/MemoryAgentBench) joins LongMemEval chat histories into 5
+long conversations of about 110 sessions and 530,000 tokens each, and asks 60 questions about each one, 300 in all.
+That is how the library is meant to be used: a long chat where summaries written once serve every later question.
 
-| Variant | Correct | Cost for 50 questions |
-|---|---|---|
-| none | 32 of 50 (64%) | $0.84 |
-| truncate | 10 of 50 (20%) | $0.10 |
-| context | 21 of 50 (42%) | $0.12 |
+- **Model:** Claude Haiku 5.5, which also writes the summaries. A Claude Haiku 5.5 judge grades each answer.
+- **Limit:** 48,000 tokens, blocks of 16,000 characters, the last 10 messages kept as they are.
+- **Variants:**
+  - `none`: the whole history, which fits in the model's 1 million token window.
+  - `reducer`: Microsoft's `SummarizingChatReducer`, which keeps the newest messages and folds the rest into one
+    summary, set to send about as much as `summary`.
+  - `summary`: this library with `CompressOldMessages` and a `MessageSummarizer`.
+  - `summary + recall`: the same, with `RecallLines = 20`.
+
+The targets, the predictions and every run are in [docs/summaries-plan.md](docs/summaries-plan.md), written before
+each run.
+
+| Variant | Right, of 300 | Median request | Largest request | Cost, summaries and judge included |
+|---|---|---|---|---|
+| none | 136 | 531k tokens | 575k tokens | $9.84 |
+| reducer | 40 | 34k tokens | 40k tokens | $0.79 |
+| summary | 137 | 34k tokens | 48k tokens | $1.54 |
+| summary + recall | **164** | 27k tokens | 48k tokens | $1.56 |
+
+Paired on the same questions (exact McNemar test, ratio of right answers with a 95% bootstrap interval):
+
+- **Recall against summary:** 63 questions only recall got right, 36 only summary. p = 0.009, ratio 1.20 (1.05 to
+  1.36).
+- **Recall against the whole history:** 63 against 35. p = 0.006, ratio 1.21 (1.06 to 1.38), at a sixth of the cost.
+- **Summary against the reducer:** 103 against 6. p < 0.001, ratio 3.42.
+
+**On questions nobody looked at.** Recall was designed by looking at those 300 questions. To check that its gain is
+not tuned to them, it was measured again on the 200 LongMemEval questions that MemoryAgentBench does not use, built
+into 4 conversations the same way ([bench/memory/lme-heldout.py](bench/memory/lme-heldout.py)). Summary got 98 right
+and recall 128: 52 against 22, p = 0.0006, ratio 1.31 (1.13 to 1.53). That run cost $1.07. The 500 questions
+together: 292 against 235, p = 0.00002, ratio 1.24 (1.13 to 1.37).
 
 What this says:
 
-- **The library keeps about two thirds of what the whole history gets right, at a seventh of the cost.**
-  Truncation keeps a third. On 14 questions only the library was right, on 3 only truncation.
-- **The model has to search, and it did not always do it.** On 13 questions it answered without searching, although
-  its instructions said to, and got 11 of them wrong. When it searched, it was right on 51%.
-- **Counting across sessions is the weak point: 1 of 12.** The model finds one mention and stops looking.
+- **Summaries keep what the whole history gets right, at a sixth of the cost.** With 530,000 tokens in front of it,
+  the model often does not find the fact and says it does not know. The summaries put the facts in a tenth of the
+  space.
+- **Recall adds about a fifth more right answers** on top of that, and the gain held on the new questions.
+- **The gain is in single facts said once.** Over the 500 questions: questions about something the user said went
+  from 38 to 60 of 70, about something the assistant said from 22 to 51 of 56. Questions that need several sessions
+  put together (51 to 56 of 133), a date worked out (61 to 59 of 133) or an updated fact (53 to 53 of 78) gain
+  little. Recall finds lines, it does not reason across them.
+- **Microsoft's reducer loses almost everything old.** It keeps no originals, and its summary, folded about 40 times,
+  keeps few facts from the early sessions.
 
-50 questions, one run each: the differences above are large enough to show, small ones would not be. The run cost
-$1.06.
+What it does not show:
+
+- One model family, and a Claude Haiku judge. The scores cannot be compared with published MemoryAgentBench results,
+  which use a GPT-4o judge.
+- The questions of this benchmark name the fact they ask for, which suits a word search. A question that shares no
+  words with its answer gets nothing from recall.
+- The reducer ran with its default prompt. A tuned prompt would likely do better.
 
 ### Run it yourself
 
@@ -187,12 +242,20 @@ $1.06.
 The API key is read from a file into that process only (`-KeyFile`). The script stops starting new runs once the
 budget is spent, and writes one CSV row per run to `bench/results`.
 
-The LongMemEval run needs `longmemeval_s_cleaned.json` (277 MB, from huggingface.co/datasets/xiaowu0162/longmemeval-cleaned):
+The long conversation run needs the Accurate_Retrieval file of MemoryAgentBench (from
+huggingface.co/datasets/ai-hyz/MemoryAgentBench), turned into the format the program reads:
 
 ```powershell
-./bench/memory/run-memory.ps1 -Data <path>/longmemeval_s_cleaned.json -Out bench/results/memory.jsonl `
-    -InputPerMTok 0.10 -CacheReadPerMTok 0.01 -CacheWritePerMTok 0.125 -OutputPerMTok 0.50 -BudgetUsd 1.5
+python -I bench/memory/mab-convert.py <path>/Accurate_Retrieval-00000-of-00001.parquet mab.json
+
+# Add -DryRun first: a stand-in for the API answers, so it shows what the run would send and cost, for free.
+./bench/memory/run-mab.ps1 -Data mab.json -Out bench/results/mab.jsonl -Variants 'summary,recall,none' `
+    -InputPerMTok 0.10 -CacheReadPerMTok 0.01 -CacheWritePerMTok 0.125 -OutputPerMTok 0.50 `
+    -LongPromptFrom 100000 -LongPriceFactor 5 -BudgetUsd 12
 ```
+
+Requests over 100,000 tokens are billed at a higher rate, so take that tier from the pricing page too. Only `none`
+reaches it here.
 
 ## Limits
 
@@ -204,13 +267,19 @@ The LongMemEval run needs `longmemeval_s_cleaned.json` (277 MB, from huggingface
   history inside the tool loop, about 1,100 tokens each, and the library cannot see or compress them. The
   measurement turns thinking off for that reason.
 - **Conversation messages are compressed only with `CompressOldMessages`.** It is off by default.
-- **The search finds words, not meanings.** It looks for the exact phrase, then for lines with all its words. Most
-  memory systems use embeddings.
+- **The search finds words, not meanings.** It ranks lines with BM25 and light stemming. A question worded
+  differently from its answer is not found. Most memory systems add embeddings.
+- **The token count is an estimate.** It comes from characters and corrects itself with the usage the model reports,
+  and recalled lines are added after it. In the long conversation runs, 4 requests of 500 went over the 48,000 limit,
+  the largest by 2.4%. For a hard limit, set `MaxContextTokens` a little below it, or plug in an exact
+  `ITokenCounter`.
 - **A restore can cost the cache.** `context_restore` brings back a whole block. If that takes the history over the
   limit again, one more block is compressed and that call does not read the cache.
 - **Small results are not compressed.** Below `MinToolResultTokens` (500 by default) a summary would save little.
-- **The summary is mechanical.** It says what the result was and how long, not what it means. Summaries written by
-  a model are a possible next step.
+- **Tool result summaries are mechanical.** They say what the result was and how long, not what it means. Only old
+  messages get summaries written by a model.
+- **Merged summaries lose detail.** When old summaries are merged to fit the limit, single facts are the first to go.
+  Recall is what brings them back.
 - **On short tasks, truncation is enough** and cheaper, as the results show.
 
 ## Build and test
