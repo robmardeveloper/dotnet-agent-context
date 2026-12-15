@@ -464,3 +464,29 @@ last two rehearsals were within 11% of the real cost. Budget cap: $2.
 **Power, said before.** If the true effect is the one measured on the 300 (64 questions only `recall` got right, 39
 only `summary`), a sample of 200 reaches p < 0.05 about half the time (simulated, 4,000 draws). So a result short of
 significance would not by itself mean the gain is not real. That is why the second case above is spelled out.
+
+## Results: recall on questions nobody looked at (2026-12-15)
+
+Run as planned, 400 answers with no error, $0.79 in all (the rehearsal said $0.79). Results in
+`bench/results/heldout-20261215.jsonl`.
+
+| | `summary` | `recall` |
+|---|---|---|
+| Correct, of 200 | 98 | 129 |
+| Only this variant right | 23 | 54 |
+
+`recall` against `summary`: McNemar p = 0.0005, ratio 1.32 (95% bootstrap interval 1.13 to 1.54). By the rule written
+before the run, **the gain is confirmed on new questions.** It is larger than on the 300 design questions (1.18), so
+there is no sign that recall was tuned to them. The 500 questions together: 291 against 235 correct, p = 0.00004,
+ratio 1.24 (1.12 to 1.37).
+
+By type, the gain is where the first run put it: single-session-assistant 9 to 26 of 26, single-session-user 10 to 20
+of 25. Multi-session 23 to 27 of 58, temporal-reasoning 32 to 33 of 58, knowledge-update 24 to 23 of 33. Questions that
+need several facts put together, or a date worked out, gain little: recall finds lines, it does not reason across them.
+The model searched in 9 questions and restored 42 times with `recall` (7 with `summary`).
+
+**One request over the limit.** With `summary`, one request (heldout-3, question 8979f9ec) was 48,113 tokens, 113 over
+the 48,000 limit (0.2%). The library counts tokens with an estimate from characters that corrects itself with the
+usage the model reports, so it can miss by a little. The largest `recall` request was 47,928. In the earlier runs no
+request went over. Who needs a hard limit should set `MaxContextTokens` a little below it, or plug in an exact
+`ITokenCounter`. The README says so.
