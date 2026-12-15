@@ -391,3 +391,42 @@ those where the merged summary misleads the model.
 
 Also reported, with no decision attached: `recall` against the previous `summary` (164, over the limit) and against
 `none` (136), with the ratio of right answers and its 95% bootstrap interval.
+
+## Results: recall (2026-12-15)
+
+`bench/results/mab-recall-20261215.jsonl`. 300 of 300 questions with no error. Largest request 47,777 tokens, inside
+the 48,000 limit.
+
+| Variant | Right | Cost |
+|---|---|---|
+| `recall` | **162/300** | $0.93 |
+| `summary` (2026-12-15) | 137/300 | $0.91 |
+| `none` | 136/300 | $9.84 |
+| previous `summary` (over the limit) | 164/300 | $3.06 |
+
+Paired by question (only one right / only the other right, two-sided McNemar, ratio of right answers with 95% bootstrap
+interval):
+
+| `recall` against | Only `recall` | Only the other | p | Ratio |
+|---|---|---|---|---|
+| `summary` | 64 | 39 | 0.018 | 1.18 (1.03 to 1.35) |
+| previous `summary` | 45 | 47 | 0.92 | 0.99 (0.88 to 1.11) |
+| `none` | 60 | 34 | 0.0095 | 1.19 (1.05 to 1.36) |
+
+**Verdict, by the rule written before the run.** Significantly better than `summary`: recall works, and the README
+recommends it. It also matches the previous `summary`, which sent requests of about 108,000 tokens, while staying
+inside a limit of 48,000. Of the 60 questions that `summary` lost against it, `recall` gets 36 back. The prediction
+was about 150, the result was 162.
+
+By question type (right / total): knowledge-update 27/45, multi-session 30/75, single-session-assistant 27/30,
+single-session-preference 10/30, single-session-user 37/45, temporal-reasoning 31/75. The biggest gains over `summary`
+are in the single-session types (assistant 13 to 27, user 28 to 37), the facts a merged summary leaves out.
+
+The model called `context_search` in only 13 questions (19 searches), fewer than with `summary`, and `context_restore`
+71 times, against 16. The recalled lines gave it the ids, and it read the originals behind them.
+
+**Spend.** $0.93, against $1.04 estimated and a $2 cap.
+
+**What it does not show.** The same limits as the run before: one model family, a Haiku judge, one benchmark, five
+histories. The questions of this benchmark name the fact they ask for, which suits a word search. A question that
+shares no words with the answer gets nothing from recall, and still depends on the model searching.
