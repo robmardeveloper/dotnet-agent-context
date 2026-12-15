@@ -41,7 +41,9 @@ public sealed class TruncatingChatClientTests
 
     private static List<ChatMessage> Truncate(List<ChatMessage> messages, int maxContextTokens)
     {
-        using var client = new TruncatingChatClient(new ScriptedChatClient(), maxContextTokens);
+        // A correction of 1, so the sizes above hold: the default starts higher, to be safe before real usage arrives.
+        using var client = new TruncatingChatClient(
+            new ScriptedChatClient(), maxContextTokens, new DotnetAgentContext.EstimatingTokenCounter(initialCorrection: 1));
         return client.Truncate(messages, options: null);
     }
 
