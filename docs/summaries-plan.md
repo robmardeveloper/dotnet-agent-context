@@ -548,3 +548,11 @@ By question type, over the 500 (`summary`, then this `recall`): single-session-u
 single-session-assistant 22 and 51 of 56, single-session-preference 10 and 13 of 30, knowledge-update 53 and 53 of 78,
 multi-session 51 and 56 of 133, temporal-reasoning 61 and 59 of 133. The gain is in questions about one detail said
 once. Questions that need several sessions put together, or dates, are not helped.
+
+**Requests over the limit.** On the 300, the largest request was 47,755 tokens. On the 200, 4 requests went over the
+48,000 limit: 48,014, 48,072, 48,411 and 49,172 tokens, at most 2.4% over. The token count is an estimate from
+characters, corrected with the usage the model reports, and recalled lines are added after it. Who needs a hard limit
+should set `MaxContextTokens` a little below it, or plug in an exact `ITokenCounter`.
+
+Against the whole history (`none`, 136 of 300): 164 against 136, 63 questions only `recall` right and 35 only `none`,
+p = 0.006, ratio 1.21 (1.06 to 1.38), at a sixth of the cost.
