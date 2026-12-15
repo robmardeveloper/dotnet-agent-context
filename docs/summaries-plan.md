@@ -430,3 +430,37 @@ The model called `context_search` in only 13 questions (19 searches), fewer than
 **What it does not show.** The same limits as the run before: one model family, a Haiku judge, one benchmark, five
 histories. The questions of this benchmark name the fact they ask for, which suits a word search. A question that
 shares no words with the answer gets nothing from recall, and still depends on the model searching.
+
+## Plan: recall on questions nobody looked at (written 2026-12-15, before the run)
+
+**Why.** Recall was designed by looking at the same 300 questions it was measured on: leaving bare numbers out of the
+query came from studying the 60 questions `summary` lost. A gain found that way can be partly tuned to those
+questions. Running the same questions again would not help either: the model answers at temperature 0, so it would
+give almost the same answers. The check is on questions that were never looked at.
+
+**Data.** LongMemEval has 500 questions and MemoryAgentBench uses 300 of them. `bench/memory/lme-heldout.py` builds
+long conversations from the other 200 the way MemoryAgentBench builds its own (checked against its file: each
+conversation is only the sessions that hold the answers to its questions, each once, in date order). The 200 are
+shuffled with seed 20261215 and split into 4 conversations of 50 questions, of 92 to 103 sessions and 1.27 to 1.44
+million characters. That is a bit smaller than MemoryAgentBench's 1.52 to 1.65 million, still about ten times the
+limit. There are no single-session-preference questions left (MemoryAgentBench took all 30). 17 are abstention
+questions. The data is the cleaned release of LongMemEval, not the original that MemoryAgentBench seems built from.
+
+**What runs.** `summary` and `recall`, question by question, on the same summaries (one store per conversation, shared
+by both), with the same model, judge, prompts, limit (48,000) and settings as the runs of 2026-12-15. Nothing in the
+library or the bench changes between that run and this one.
+
+**Rehearsal, with no API call.** 400 answers with no error, largest request 30,753 tokens, estimated cost $0.79. The
+last two rehearsals were within 11% of the real cost. Budget cap: $2.
+
+**Decision rule.** `recall` against `summary`, paired, two-sided McNemar test:
+
+- Significantly better (p < 0.05): the gain is confirmed on new questions. The README gives both measurements.
+- Better but not significant: consistent with the first run, not proven on its own. The README says so, with both
+  numbers and the interval. The 500 questions together are reported too, marked as including the 300 used for design.
+- Equal or worse: the gain did not hold. The README says recall helped on the questions it was designed on and not on
+  new ones, and does not recommend it.
+
+**Power, said before.** If the true effect is the one measured on the 300 (64 questions only `recall` got right, 39
+only `summary`), a sample of 200 reaches p < 0.05 about half the time (simulated, 4,000 draws). So a result short of
+significance would not by itself mean the gain is not real. That is why the second case above is spelled out.
