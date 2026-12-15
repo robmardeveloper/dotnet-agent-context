@@ -524,3 +524,27 @@ no longer unseen, but nothing in this change was chosen by looking at them: it o
 - Against the first `recall` (162 of 300, 129 of 200). This says whether the instruction helps once the lines are
   there. If it is significantly worse, the README says that with recall the instruction should be left out, and shows
   both. Otherwise the README uses this run, since it is the configuration the plan described.
+
+## Results: recall with the search instruction (2026-12-15)
+
+Real cost $1.56 ($0.92 for the 300, $0.64 for the 200), 10% below the $1.73 estimate. No errors.
+
+| Set | `summary` | `recall`, this run | McNemar against `summary` | Ratio (95% bootstrap) | First `recall` | McNemar against it |
+|---|---|---|---|---|---|---|
+| MemoryAgentBench, 300 | 137 | 164 | 63 to 36, p = 0.009 | 1.20 (1.05 to 1.36) | 162 | 31 to 29, p = 0.90 |
+| Held-out, 200 | 98 | 128 | 52 to 22, p = 0.0006 | 1.31 (1.13 to 1.53) | 129 | 16 to 17, p = 1 |
+| Together, 500 | 235 | 292 | 115 to 58, p = 0.00002 | 1.24 (1.13 to 1.37) | 291 | 47 to 46, p = 1 |
+
+"63 to 36" means 63 questions only `recall` got right and 36 only `summary` got right.
+
+**Against `summary`: significantly better on each set and on the 500.** The recalled lines are a gain on their own,
+not an effect of the missing instruction. The README recommends `recall` with these numbers.
+
+**Against the first `recall`: no difference** (292 against 291 of 500). With the lines in the prompt, the instruction
+neither helps nor hurts the score. It does change behaviour: the model searched in 47 answers instead of 22, and made
+113 restores. The README uses this run, as the plan said, since it is the configuration the library describes.
+
+By question type, over the 500 (`summary`, then this `recall`): single-session-user 38 and 60 of 70,
+single-session-assistant 22 and 51 of 56, single-session-preference 10 and 13 of 30, knowledge-update 53 and 53 of 78,
+multi-session 51 and 56 of 133, temporal-reasoning 61 and 59 of 133. The gain is in questions about one detail said
+once. Questions that need several sessions put together, or dates, are not helped.
