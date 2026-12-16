@@ -263,4 +263,78 @@ public class ToolResultCompressorTests
         Assert.Equal(compressedBefore, Contents(second).Take(compressedBefore.Count));
         Assert.True(second.Reused >= compressedBefore.Count);
     }
+
+    /// <summary>A question and one round where the model asked for <paramref name="calls"/> tools at once.</summary>
+    private static List<ChatMessage> ParallelHistory(int calls, string? result = null)
+    {
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.User, "How many items did I replace?"),
+            new(ChatRole.Assistant, [.. Enumerable.Range(1, calls).Select(i =>
+                (AIContent)new FunctionCallContent($"call-{i}", "context_search", new Dictionary<string, object?> { ["query"] = $"q{i}" }))]),
+        };
+        history.AddRange(Enumerable.Range(1, calls).Select(i =>
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", result ?? BigResult)])));
+        return history;
+    }
+
+    [Fact]
+    public void Compact_ManyResultsFromOneRound_AreAllKeptAndStayOverTheLimit()
+    {
+        // Why CompactRecent exists: the results of one round are all recent, so Compact keeps every one of them.
+        var options = Options();
+
+        var result = new ToolResultCompressor(options).Compact(ParallelHistory(6), null);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.True(result.TokensAfter > options.MaxContextTokens);
+    }
+
+    [Fact]
+    public void CompactRecent_ManyResultsFromOneRound_FitsAndKeepsTheNewestWhole()
+    {
+        var options = Options();
+        var compressor = new ToolResultCompressor(options);
+        var history = ParallelHistory(6);
+
+        var result = compressor.CompactRecent(compressor.Compact(history, null).Messages, null);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        Assert.Equal(options.TokenCounter.CountTokens(result.Messages), result.TokensAfter);
+        var texts = ResultTexts(result.Messages);
+        Assert.Equal(BigResult, texts[^1]);
+        // Oldest first: the compressed ones come before the whole ones.
+        var compressed = texts.Select(t => t != BigResult).ToList();
+        Assert.Equal(result.NewlyCompressed, compressed.Count(c => c));
+        Assert.Equal(compressed.OrderByDescending(c => c), compressed);
+        // Nothing is lost: each compressed result can be restored in full.
+        var summary = texts[0];
+        Assert.Equal(BigResult, ContextTools.Restore(options, summary[1..summary.IndexOf(']', StringComparison.Ordinal)]));
+        // The caller's history is not changed.
+        Assert.All(ResultTexts(history), t => Assert.Equal(BigResult, t));
+    }
+
+    [Fact]
+    public void CompactRecent_UnderTheLimit_ChangesNothing()
+    {
+        var history = ParallelHistory(2);
+
+        var result = new ToolResultCompressor(Options()).CompactRecent(history, null);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.Equal(history, result.Messages);
+    }
+
+    [Fact]
+    public void CompactRecent_NewestResultAloneOverTheLimit_StaysWhole()
+    {
+        // The one case left over the limit: the result the model has just received is bigger than the limit itself.
+        var huge = string.Join("\n", Enumerable.Repeat(BigResult, 6));
+        var history = ParallelHistory(1, huge);
+
+        var result = new ToolResultCompressor(Options()).CompactRecent(history, null);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.Equal(huge, Assert.Single(ResultTexts(result.Messages)));
+    }
 }

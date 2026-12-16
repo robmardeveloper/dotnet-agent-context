@@ -82,6 +82,14 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
                 compaction.NewlyCompressed + conversation.NewlyCompressed, compaction.Reused + conversation.Reused);
         }
 
+        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        {
+            // Still over after the old results and messages: the recent results give way too, except the newest.
+            var recent = compressor.CompactRecent(compaction.Messages, chatOptions);
+            compaction = new Compaction(recent.Messages, compaction.TokensBefore, recent.TokensAfter,
+                compaction.NewlyCompressed + recent.NewlyCompressed, compaction.Reused);
+        }
+
         this.options.Metrics.Compacted(compaction);
         var messages = Recall.Add(this.options, compaction.Messages, chatOptions, compaction.TokensAfter);
         return (messages, chatOptions);

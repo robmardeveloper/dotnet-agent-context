@@ -85,6 +85,59 @@ internal sealed class ToolResultCompressor(ContextManagementOptions options)
         return new Compaction(working, before, counter.CountTokens(working, chatOptions), compressed, reused);
     }
 
+    /// <summary>
+    /// The last step, for when everything else is done and the history is still over the limit: the recent tool calls
+    /// and results that <see cref="Compact"/> keeps whole are compressed too, oldest first, until it fits. The newest
+    /// result and its call stay whole, so a result the model has just restored is never taken away again.
+    /// </summary>
+    /// <remarks>
+    /// It happens when the model asks for many tools at once: all those results come from one round, so they are all
+    /// recent. Keeping them is a preference, the limit is a promise, so the limit wins.
+    /// </remarks>
+    public Compaction CompactRecent(IReadOnlyList<ChatMessage> messages, ChatOptions? chatOptions)
+    {
+        var counter = options.TokenCounter;
+        var before = counter.CountTokens(messages, chatOptions);
+        var results = FindResults(messages);
+        if (before <= options.MaxContextTokens || results.Count == 0)
+        {
+            return new Compaction(messages, before, before, 0, 0);
+        }
+
+        var newest = Result(messages, results[^1]).CallId;
+        var calls = FindCalls(messages);
+        var working = messages.ToArray();
+        var tokens = before;
+        var compressed = 0;
+        foreach (var position in FindItems(messages))
+        {
+            if (tokens <= options.MaxContextTokens)
+            {
+                break;
+            }
+
+            var keep = messages[position.Message].Contents[position.Content] switch
+            {
+                FunctionResultContent result => result.CallId == newest,
+                FunctionCallContent call => call.CallId == newest,
+                _ => true,
+            };
+            if (keep || TryCompress(messages, position, calls) is not { } compression)
+            {
+                continue;
+            }
+
+            options.Store.Save(compression.Entry);
+            Replace(working, position, compression.Entry.Summary);
+            tokens -= compression.Saved;
+            compressed++;
+        }
+
+        return compressed == 0
+            ? new Compaction(messages, before, before, 0, 0)
+            : new Compaction(working, before, counter.CountTokens(working, chatOptions), compressed, 0);
+    }
+
     /// <summary>The id the model sees. It comes from the call id and the text, so it is the same on every request.</summary>
     internal static string IdFor(FunctionResultContent result) => Id(result.CallId + "\n" + Text(result));
 

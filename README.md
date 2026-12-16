@@ -247,8 +247,9 @@ What it does not show:
   such as long coding sessions, were not measured this way.
 - A Claude Haiku judge grades every answer. The scores cannot be compared with published MemoryAgentBench results,
   which use a GPT-4o judge.
-- The library estimates tokens from characters. gpt-6-luna counted the largest `summary` request at 54,000 tokens,
-  above the 48,000 limit. With a hard limit, set `MaxContextTokens` a little lower or plug in an exact `ITokenCounter`.
+- One `summary` request reached 54,000 tokens, above the 48,000 limit. The model had asked for many searches at once,
+  and the library kept all those recent results whole. Now recent results are compressed too when the history does
+  not fit, except the newest (see Limits). The numbers above were measured before that change.
 - The questions of this benchmark name the fact they ask for, which suits a word search. A question that shares no
   words with its answer gets nothing from recall.
 - The reducer ran with its default prompt. A tuned prompt would likely do better.
@@ -289,10 +290,15 @@ with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which co
 
 ## Limits
 
-- **A single result bigger than the limit stays.** The newest results are never compressed, because the model is
-  using them. In task 06 one test log was about 34,000 tokens, more than the whole 20,000 token limit. So requests
-  went over the limit with the library (up to 53k) and with truncation (up to 41k). Logs full of paths take about
-  1.8 characters per token, not 4, so the estimate also falls short until it calibrates.
+- **What can still go over the limit.** The library keeps the last `KeepRecentToolResults` results whole, because
+  the model is using them. When that does not fit, they are compressed too, oldest first, except the newest one. So
+  a request goes over the limit only when what cannot be compressed is bigger than the limit: the newest result, the
+  last `KeepRecentMessages` messages and the summaries themselves (12 lines of each result, so dozens of large
+  results in one turn can still fill it). In task 06 one test log was about 34,000 tokens, more than the whole 20,000 token limit. So
+  requests went over the limit with the library (up to 53k) and with truncation (up to 41k). Logs full of paths take
+  about 1.8 characters per token, not 4, so the estimate also falls short until it calibrates.
+- **Many tools at once can loop.** If the model asks for several large results in one round and they do not fit,
+  all but the newest reach it as summaries. It can restore them one by one, at the cost of more calls.
 - **Hidden reasoning is not managed.** With extended thinking on, the model's reasoning blocks travel with the
   history inside the tool loop, about 1,100 tokens each, and the library cannot see or compress them. The
   measurement turns thinking off for that reason.
@@ -301,8 +307,8 @@ with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which co
   differently from its answer is not found. Most memory systems add embeddings.
 - **The token count is an estimate.** It comes from characters and corrects itself with the usage the model reports,
   and recalled lines are added after it. In the long conversation runs, 4 requests of 500 went over the 48,000 limit,
-  the largest by 2.4%. For a hard limit, set `MaxContextTokens` a little below it, or plug in an exact
-  `ITokenCounter`.
+  the largest by 2.4%. If going over by a few percent is not acceptable, set `MaxContextTokens` a little below the
+  real limit, or plug in an exact `ITokenCounter`.
 - **A restore can cost the cache.** `context_restore` brings back a whole block. If that takes the history over the
   limit again, one more block is compressed and that call does not read the cache.
 - **Small results are not compressed.** Below `MinToolResultTokens` (500 by default) a summary would save little.
