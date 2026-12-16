@@ -252,6 +252,9 @@ namespace MemoryBench
 
         public const int MaxOutputTokens = 1_024;
 
+        // The judge of every MemoryAgentBench run, whichever model answers.
+        public const string JudgeModel = "claude-haiku-5-5";
+
         public const int MaxSummaryTokens = 2_048;
 
         public const int MaxToolRounds = 8;
@@ -276,6 +279,7 @@ namespace MemoryBench
         public static ChatOptions SummarizerOptions(string modelId) => new()
         {
             Temperature = 0,
+            MaxOutputTokens = MaxSummaryTokens,
             RawRepresentationFactory = _ => new MessageCreateParams
             {
                 Model = modelId, MaxTokens = MaxSummaryTokens, Messages = [], Thinking = new ThinkingConfigDisabled(),
@@ -364,7 +368,7 @@ namespace MemoryBench
         internal static async Task<Row> AnswerAsync(
             IChatClient model, string modelId, Question question, Variant variant, int maxContext,
             EstimatingTokenCounter counter, Prices prices, IContextStore? store = null,
-            IReadOnlyList<ChatMessage>? history = null)
+            IReadOnlyList<ChatMessage>? history = null, IChatClient? judge = null)
         {
             // With a history already reduced, the question goes after it instead of after the whole history.
             List<ChatMessage> Messages() => history is null ? question.ToMessages() : [.. history, question.ToMessages()[^1]];
@@ -411,11 +415,11 @@ namespace MemoryBench
                 Temperature = 0,
                 RawRepresentationFactory = _ => new MessageCreateParams
                 {
-                    Model = modelId, MaxTokens = 10, Messages = [], Thinking = new ThinkingConfigDisabled(),
+                    Model = judge is null ? modelId : JudgeModel, MaxTokens = 10, Messages = [], Thinking = new ThinkingConfigDisabled(),
                 },
             };
             var (correct, judgeUsage) = error is null
-                ? await Judge.GradeAsync(model, judgeOptions, question, answer, CancellationToken.None)
+                ? await Judge.GradeAsync(judge ?? model, judgeOptions, question, answer, CancellationToken.None)
                 : (false, null);
             var judgeCost = prices.Of(judgeUsage);
 
@@ -451,6 +455,8 @@ namespace MemoryBench
             // which only happens with the tools.
             var options = new ChatOptions
             {
+                // The Anthropic request below sets the same limit. Other providers read it from here.
+                MaxOutputTokens = MaxOutputTokens,
                 Instructions = variant switch
                 {
                     Variant.Context => Instructions + "\n" + ContextInstructions,

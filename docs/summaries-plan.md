@@ -608,7 +608,7 @@ the pilot's cost per question is more than 30% above it, the run stops there and
 | **Total** | **about $6.70** |
 
 Each provider counts tokens its own way, so the real cost may move by 20 to 30%. The program stops at a budget of $10,
-and the key itself has a hard limit of $15 a month at OpenAI.
+and the account is prepaid with auto-reload off, so OpenAI stops the requests when the credit runs out.
 
 **Targets and predictions, written now:**
 
@@ -621,3 +621,54 @@ and the key itself has a hard limit of $15 a month at OpenAI.
 
 Reported after: right answers out of 300 for each variant, the paired comparisons with the exact McNemar test and the
 bootstrap ratio, results by question type, request sizes, cache reads, reasoning tokens and cost.
+
+**Change before the pilot (2026-12-15).** The key belongs to a project with its data kept in Europe, so the requests go
+to `eu.api.openai.com`. OpenAI's pricing page: "Regional processing (data residency) adds 10% for models released on
+or after March 5, 2026." The page does not give gpt-6-luna's release date, so the run takes the higher reading and
+prices every request 10% up: input $0.11, cache read $0.011, cache write $0.1375, output $0.55 per million, with the
+same long-prompt factors. The estimate goes from about $6.70 to about $7.35, still under the $10 budget. The judge is
+unchanged.
+
+## Results: gpt-6-luna (run 2026-12-15 and 16)
+
+**Pilot.** 3 questions of `mab-17` with the three variants, $0.205 against about $0.33 estimated, no error. Answers,
+summaries and usage came back as planned. The explicit breakpoint before the question works: the second question of
+`none` read 330,287 of its 330,952 tokens from the cache. Results in `bench/results/openai-pilot-20261215.jsonl`.
+
+**Run.** All 900 answers, no error, $3.86 (pilot included, $4.07). Results in `bench/results/mab-openai-20261215.jsonl`.
+gpt-6-luna counts the histories as 328,000 to 360,000 tokens, against about 530,000 for Claude Haiku, so every `none`
+request still paid the long rate. The largest `summary` request was 54,141 tokens, the largest `recall` one 46,770.
+Cache reads: 99% of `none`'s input, 90% of `summary`'s and 88% of `recall`'s. Reasoning was off: 65,000 output tokens
+in all, nothing billed as reasoning. Summaries: 513 calls for $0.46. The model searched in 125 of the 300 `recall`
+questions (231 searches).
+
+| Variant | Right of 300 | Cost | Claude Haiku 5.5, right of 300 |
+|---|---|---|---|
+| `none` | 152 | $2.59 | 136 |
+| `summary` | 167 | $0.85 (summaries $0.46 included) | 137 |
+| `recall` | 182 | $0.40, $0.86 with the summaries | 164 |
+
+Paired comparisons, exact McNemar test and 95% bootstrap interval of the ratio:
+
+- `summary` against `none`: 50 against 35, p = 0.13, ratio 1.10 (0.98 to 1.23).
+- `recall` against `summary`: 43 against 28, p = 0.096, ratio 1.09 (0.99 to 1.20).
+- `recall` against `none`: 58 against 28, p = 0.002, ratio 1.20 (1.08 to 1.34).
+
+By type (`none` / `summary` / `recall`): knowledge-update 31 / 31 / 29 of 45, multi-session 20 / 33 / 33 of 75,
+single-session-assistant 29 / 26 / 30 of 30, single-session-preference 5 / 8 / 16 of 30, single-session-user
+37 / 38 / 42 of 45, temporal-reasoning 30 / 31 / 32 of 75.
+
+**Against the targets written before the run:**
+
+- `summary` keeps at least 95% of `none`'s right answers: met, 167 against 152 (110%). As predicted.
+- `recall` significantly better than `summary`: not met. The ratio, 1.09, is where the prediction put it (1.10 to
+  1.15), but with p = 0.096 the difference could be chance. On this family the gain of recall over summary alone is not
+  shown.
+- `recall` costs less than a third of `none`: met by a hair, 33.1% with the summaries counted (15% without them). The
+  prediction said about a quarter. It missed because gpt-6-luna's tokens are fewer and its cache reads cheap, so the
+  whole history costs less than expected.
+
+What holds on both families: `recall` beats the whole history, with the same ratio, 1.20 on gpt-6-luna and 1.21 on
+Claude Haiku, both significant, at a third of the cost or less. What holds only on Claude Haiku: `recall` beating
+`summary` alone. gpt-6-luna does better than Claude Haiku with `summary` alone (167 against 137), which leaves recall
+less to win back.

@@ -17,17 +17,21 @@ namespace MemoryBench;
 /// </summary>
 internal sealed record MabContext(string Id, IReadOnlyList<Question> Questions);
 
-/// <summary>Per-call prices, with a higher tier for long prompts, as Claude Haiku 5.5 charges.</summary>
+/// <summary>Per-call prices, with a higher tier for long prompts, as Claude Haiku 5.5 and gpt-6-luna charge.</summary>
 /// <remarks>
 /// A request whose prompt (input, cache reads and cache writes together) is over <see cref="LongFrom"/> tokens pays
-/// every price of that request times <see cref="LongFactor"/>, output included. Each request is priced on its own.
+/// its prompt prices times <see cref="LongFactor"/> and its output price times <see cref="LongOutFactor"/>. Claude
+/// Haiku 5.5 uses one factor for both (5), gpt-6-luna two (2 and 1.5). Each request is priced on its own.
 /// </remarks>
-internal sealed record Prices(double In, double Read, double Write, double Out, long LongFrom, double LongFactor)
+internal sealed record Prices(double In, double Read, double Write, double Out, long LongFrom, double LongFactor, double LongOutFactor)
 {
     public static Prices From(Arguments arguments) => new(
         Number(arguments, "input-per-mtok"), Number(arguments, "cache-read-per-mtok"),
         Number(arguments, "cache-write-per-mtok"), Number(arguments, "output-per-mtok"),
-        (long)Number(arguments, "long-prompt-from"), Number(arguments, "long-price-factor"));
+        (long)Number(arguments, "long-prompt-from"), Number(arguments, "long-price-factor"),
+        arguments.Optional("long-output-factor") is { } output
+            ? double.Parse(output, CultureInfo.InvariantCulture)
+            : Number(arguments, "long-price-factor"));
 
     public double Of(UsageDetails? usage)
     {
@@ -39,9 +43,9 @@ internal sealed record Prices(double In, double Read, double Write, double Out, 
         var input = usage.InputTokenCount ?? 0;
         var cached = usage.CachedInputTokenCount ?? 0;
         var written = usage.AdditionalCounts?.GetValueOrDefault(UsageTally.CacheWriteKey) ?? 0;
-        var factor = input > LongFrom ? LongFactor : 1;
-        return factor * (((input - cached - written) * In) + (cached * Read) + (written * Write)
-            + ((usage.OutputTokenCount ?? 0) * Out)) / 1e6;
+        var isLong = input > LongFrom;
+        return (((isLong ? LongFactor : 1) * (((input - cached - written) * In) + (cached * Read) + (written * Write)))
+            + ((isLong ? LongOutFactor : 1) * (usage.OutputTokenCount ?? 0) * Out)) / 1e6;
     }
 
     private static double Number(Arguments arguments, string name) =>
@@ -101,10 +105,25 @@ internal static class Mab
             : [];
         var spent = done.Sum(row => row.CostUsd + row.JudgeCostUsd);
 
+        // With --provider openai the answers and the summaries go to OpenAI. The judge stays Claude Haiku 5.5 with the
+        // same prompts, so the scores sit beside the Claude runs. Its prompts are short, where both price lists match.
+        var provider = arguments.Optional("provider") ?? "anthropic";
+        if (provider == "openai" && dryRun)
+        {
+            throw new InvalidOperationException("--dry-run only stands in for the Anthropic API.");
+        }
+
         HttpMessageHandler transport = dryRun ? new FakeAnthropicHandler() : new HttpClientHandler();
         var http = new HttpClient(new CacheBreakpointHandler(transport)) { Timeout = TimeSpan.FromMinutes(10) };
         var client = dryRun ? new AnthropicClient { ApiKey = "not-a-key", HttpClient = http } : new AnthropicClient { HttpClient = http };
-        using var model = client.AsIChatClient(modelId, Bench.MaxOutputTokens);
+        using var anthropic = client.AsIChatClient(Bench.JudgeModel, Bench.MaxOutputTokens);
+        using var model = provider switch
+        {
+            "anthropic" => client.AsIChatClient(modelId, Bench.MaxOutputTokens),
+            "openai" => OpenAIBench.Create(modelId, arguments.Optional("endpoint") ?? "https://api.openai.com/v1"),
+            _ => throw new ArgumentException($"Unknown provider {provider}."),
+        };
+        var judge = provider == "anthropic" ? null : anthropic;
 
         foreach (var context in await ReadAsync(data))
         {
@@ -144,7 +163,7 @@ internal static class Mab
 
                     var row = await Bench.AnswerAsync(model, modelId, question, variant, maxContext, counter, prices,
                         variant is Variant.Summary or Variant.Recall ? store : null,
-                        variant == Variant.Reducer ? reduced : null) with { Context = context.Id };
+                        variant == Variant.Reducer ? reduced : null, judge) with { Context = context.Id };
                     if (variant == Variant.Reducer && reduction is { } made)
                     {
                         row = row with
