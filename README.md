@@ -175,7 +175,8 @@ with what turned out right and wrong. The runs in these tables cost $0.88 in tot
 long conversations of about 110 sessions and 530,000 tokens each, and asks 60 questions about each one, 300 in all.
 That is how the library is meant to be used: a long chat where summaries written once serve every later question.
 
-- **Model:** Claude Haiku 5.5, which also writes the summaries. A Claude Haiku 5.5 judge grades each answer.
+- **Model:** Claude Haiku 5.5, which also writes the summaries, and then OpenAI's gpt-6-luna (below). A Claude Haiku
+  5.5 judge grades each answer.
 - **Limit:** 48,000 tokens, blocks of 16,000 characters, the last 10 messages kept as they are.
 - **Variants:**
   - `none`: the whole history, which fits in the model's 1 million token window.
@@ -207,12 +208,32 @@ into 4 conversations the same way ([bench/memory/lme-heldout.py](bench/memory/lm
 and recall 128: 52 against 22, p = 0.0006, ratio 1.31 (1.13 to 1.53). That run cost $1.07. The 500 questions
 together: 292 against 235, p = 0.00002, ratio 1.24 (1.13 to 1.37).
 
+**On another model family.** To check that the gain is not a Claude Haiku habit, the same 300 questions were run with
+OpenAI's gpt-6-luna answering and writing the summaries, with the same settings and the same Claude Haiku judge. That
+run cost $4.07.
+
+| Variant | Right, of 300 | Median request | Largest request | Cost, summaries and judge included |
+|---|---|---|---|---|
+| none | 152 | 331k tokens | 360k tokens | $2.60 |
+| summary | 167 | 21k tokens | 54k tokens | $0.85 |
+| summary + recall | **182** | 21k tokens | 47k tokens | $0.86 |
+
+- **Recall against the whole history:** 58 against 28. p = 0.002, ratio 1.20 (1.08 to 1.34), at a third of the cost.
+  The same gain as with Claude Haiku.
+- **Summary against the whole history:** 50 against 35. p = 0.13, ratio 1.10 (0.98 to 1.23). At least as good.
+- **Recall against summary:** 43 against 28. p = 0.096, ratio 1.09 (0.99 to 1.20). Better, but not by enough to rule
+  out chance. gpt-6-luna already does well with the summaries alone (167, against 137 for Claude Haiku), so recall
+  has less to win back.
+
 What this says:
 
+- **On both model families, summaries with recall get more right than the whole history,** by a fifth, at a third of
+  the cost or less.
 - **Summaries keep what the whole history gets right, at a sixth of the cost.** With 530,000 tokens in front of it,
   the model often does not find the fact and says it does not know. The summaries put the facts in a tenth of the
   space.
-- **Recall adds about a fifth more right answers** on top of that, and the gain held on the new questions.
+- **With Claude Haiku, recall adds about a fifth more right answers** on top of that, and the gain held on the new
+  questions. With gpt-6-luna it adds less, and the difference could be chance.
 - **The gain is in single facts said once.** Over the 500 questions: questions about something the user said went
   from 38 to 60 of 70, about something the assistant said from 22 to 51 of 56. Questions that need several sessions
   put together (51 to 56 of 133), a date worked out (61 to 59 of 133) or an updated fact (53 to 53 of 78) gain
@@ -222,8 +243,12 @@ What this says:
 
 What it does not show:
 
-- One model family, and a Claude Haiku judge. The scores cannot be compared with published MemoryAgentBench results,
+- One benchmark of personal chat histories, 300 questions (500 with Claude Haiku), and two small models. Other uses,
+  such as long coding sessions, were not measured this way.
+- A Claude Haiku judge grades every answer. The scores cannot be compared with published MemoryAgentBench results,
   which use a GPT-4o judge.
+- The library estimates tokens from characters. gpt-6-luna counted the largest `summary` request at 54,000 tokens,
+  above the 48,000 limit. With a hard limit, set `MaxContextTokens` a little lower or plug in an exact `ITokenCounter`.
 - The questions of this benchmark name the fact they ask for, which suits a word search. A question that shares no
   words with its answer gets nothing from recall.
 - The reducer ran with its default prompt. A tuned prompt would likely do better.
@@ -256,6 +281,11 @@ python -I bench/memory/mab-convert.py <path>/Accurate_Retrieval-00000-of-00001.p
 
 Requests over 100,000 tokens are billed at a higher rate, so take that tier from the pricing page too. Only `none`
 reaches it here.
+
+To run it on OpenAI, add `-Provider openai -Model gpt-6-luna` and OpenAI's prices. The key is read from
+`-OpenAIKeyFile`, and the judge stays Claude Haiku. gpt-6-luna bills prompts over 272,000 tokens at 2 times the input
+price and 1.5 times the output price (`-LongPromptFrom 272000 -LongPriceFactor 2 -LongOutputFactor 1.5`). Projects
+with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which costs 10% more.
 
 ## Limits
 
