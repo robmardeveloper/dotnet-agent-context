@@ -81,12 +81,35 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
 
     private const string MessageSeparator = "\n\n";
 
-    public async Task<Compaction> CompactAsync(
-        IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, CancellationToken cancellationToken = default)
+    public Task<Compaction> CompactAsync(
+        IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, CancellationToken cancellationToken = default) =>
+        CompactAsync(history, chatOptions, lastResort: false, writeSummaries: true, cancellationToken);
+
+    /// <summary>
+    /// The last step for messages, when the history is still over the limit after everything else: the recent
+    /// messages that <see cref="ContextManagementOptions.KeepRecentMessages"/> keeps are compressed too, up to the
+    /// user's last message, which opens the current turn and is never touched. It goes only to the limit, not below.
+    /// </summary>
+    /// <param name="history">The history to compress.</param>
+    /// <param name="chatOptions">The options of the request, for the count.</param>
+    /// <param name="writeSummaries">
+    /// False to make only stubs, without calling the <see cref="ContextManagementOptions.MessageSummarizer"/>. For a
+    /// history whose text changes on every request, where a written summary would be paid for and never reused.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the summaries.</param>
+    public Task<Compaction> CompactLastResortAsync(
+        IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, bool writeSummaries = true,
+        CancellationToken cancellationToken = default) =>
+        CompactAsync(history, chatOptions, lastResort: true, writeSummaries, cancellationToken);
+
+    private async Task<Compaction> CompactAsync(
+        IReadOnlyList<ChatMessage> history, ChatOptions? chatOptions, bool lastResort, bool writeSummaries,
+        CancellationToken cancellationToken)
     {
+        var summarizer = writeSummaries ? options.MessageSummarizer : null;
         var counter = options.TokenCounter;
         var before = counter.CountTokens(history, chatOptions);
-        var blocks = FindBlocks(history);
+        var blocks = FindBlocks(history, lastResort);
         // What replaces the history, by the index of its first block: one block's summary, or a group's.
         var parts = new SortedDictionary<int, Part>();
 
@@ -109,18 +132,21 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
 
         // Step 2: compress more blocks, oldest first, until the history is below the target. Written summaries take a
         // model call each, so the blocks that seem needed are summarized together, then the size is checked again.
-        var target = options.MaxContextTokens - options.CompressInBlocksOf;
+        // The last resort only makes the history fit. The usual margin would cost recent messages for nothing.
+        var target = lastResort ? options.MaxContextTokens : options.MaxContextTokens - options.CompressInBlocksOf;
+        // The minimum size keeps small blocks whole while there is room. As a last resort any saving counts.
+        var minimum = lastResort ? 0 : options.MinToolResultTokens;
         var compressed = 0;
         var tried = new HashSet<int>();
         while (tokens > target)
         {
-            var batch = NextBatch(blocks, parts, tried, tokens - target);
+            var batch = NextBatch(blocks, parts, tried, tokens - target, summarizer);
             if (batch.Count == 0)
             {
                 break;
             }
 
-            var made = await CompressAllAsync([.. batch.Select(i => blocks[i])], cancellationToken).ConfigureAwait(false);
+            var made = await CompressAllAsync([.. batch.Select(i => blocks[i])], minimum, summarizer, cancellationToken).ConfigureAwait(false);
             for (var i = 0; i < batch.Count; i++)
             {
                 if (made[i] is not { } compression)
@@ -135,11 +161,11 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             }
         }
 
-        // Step 3: when every old block is summarized and the summaries still do not fit, merge groups of them into one
-        // summary each, oldest first, and groups of groups if needed.
-        if (tokens > target && options.MessageSummarizer is { } summarizer)
+        // Step 3: when every old block is compressed and the summaries still do not fit, merge groups of them into one
+        // each, oldest first, and groups of groups if needed.
+        if (tokens > target)
         {
-            (tokens, var merged) = await MergeGroupsAsync(summarizer, blocks, parts, tokens, target, cancellationToken)
+            (tokens, var merged) = await MergeGroupsAsync(blocks, parts, tokens, target, summarizer, cancellationToken)
                 .ConfigureAwait(false);
             compressed += merged;
         }
@@ -224,7 +250,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     }
 
     private async Task<(int Tokens, int Merged)> MergeGroupsAsync(
-        IChatClient summarizer, List<Block> blocks, SortedDictionary<int, Part> parts, int tokens, int target,
+        List<Block> blocks, SortedDictionary<int, Part> parts, int tokens, int target, IChatClient? summarizer,
         CancellationToken cancellationToken)
     {
         var merged = 0;
@@ -238,7 +264,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
                 }
 
                 var id = GroupId(level, children);
-                if (await TryMergeAsync(summarizer, level, children, id, cancellationToken).ConfigureAwait(false) is not { } entry)
+                if (await TryMergeAsync(level, children, id, summarizer, cancellationToken).ConfigureAwait(false) is not { } entry)
                 {
                     continue;
                 }
@@ -255,11 +281,23 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     }
 
     private async Task<CompressedResult?> TryMergeAsync(
-        IChatClient summarizer, int level, List<Part> children, string id, CancellationToken cancellationToken)
+        int level, List<Part> children, string id, IChatClient? summarizer, CancellationToken cancellationToken)
     {
         // Restoring a group gives the summaries it was made from, each with its own id, so the model can go down one
         // more level, to the messages themselves.
         var original = string.Join(MessageSeparator, children.Select(c => c.Text));
+        var messages = children.Sum(c => c.Count);
+        if (summarizer is null)
+        {
+            // Without a summarizer the group is a mechanical note, like the stubs it replaces. It costs nothing to
+            // make and always fits, so the stubs never pile up past the limit.
+            var note = string.Create(CultureInfo.InvariantCulture,
+                $"[{id}] {messages} earlier messages compressed, in {children.Count} parts. {ContextTools.RestoreName} with id \"{id}\" gives the note of each part, with the id that gives its messages in full.");
+            return Tokens(note) < children.Sum(c => Tokens(c.Text))
+                ? new CompressedResult(id, GroupSourceName, original, note)
+                : null;
+        }
+
         string written;
         try
         {
@@ -278,7 +316,6 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             return null;
         }
 
-        var messages = children.Sum(c => c.Count);
         var summary = string.Create(CultureInfo.InvariantCulture,
             $"[{id}] Summary of {messages} earlier messages, in {children.Count} parts. {ContextTools.RestoreName} with id \"{id}\" gives the summary of each part, with the id that gives its messages in full.\n")
             + written;
@@ -294,7 +331,8 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
 
     // The oldest blocks not compressed yet whose expected saving covers the excess. Without a summarizer the saving
     // is exact and only one block is taken at a time, as the stub costs nothing to make.
-    private List<int> NextBatch(List<Block> blocks, SortedDictionary<int, Part> parts, HashSet<int> tried, int excess)
+    private List<int> NextBatch(
+        List<Block> blocks, SortedDictionary<int, Part> parts, HashSet<int> tried, int excess, IChatClient? summarizer)
     {
         var covered = parts.Values.SelectMany(part => Enumerable.Range(part.FirstBlock, part.Blocks)).ToHashSet();
         var batch = new List<int>();
@@ -307,7 +345,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             }
 
             batch.Add(i);
-            expected += options.MessageSummarizer is null ? excess : Tokens(blocks[i].Text) * ExpectedSummarySaving;
+            expected += summarizer is null ? excess : Tokens(blocks[i].Text) * ExpectedSummarySaving;
             if (expected >= excess)
             {
                 break;
@@ -317,11 +355,12 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
         return batch;
     }
 
-    private async Task<(CompressedResult Entry, int Saved)?[]> CompressAllAsync(List<Block> batch, CancellationToken cancellationToken)
+    private async Task<(CompressedResult Entry, int Saved)?[]> CompressAllAsync(
+        List<Block> batch, int minimum, IChatClient? summarizer, CancellationToken cancellationToken)
     {
-        if (options.MessageSummarizer is not { } summarizer)
+        if (summarizer is null)
         {
-            return [.. batch.Select(TryCompress)];
+            return [.. batch.Select(block => TryCompress(block, minimum))];
         }
 
         using var gate = new SemaphoreSlim(options.MaxParallelSummaries);
@@ -330,7 +369,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return await TrySummarizeAsync(summarizer, block, cancellationToken).ConfigureAwait(false);
+                return await TrySummarizeAsync(summarizer, block, minimum, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -340,10 +379,10 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     }
 
     private async Task<(CompressedResult Entry, int Saved)?> TrySummarizeAsync(
-        IChatClient summarizer, Block block, CancellationToken cancellationToken)
+        IChatClient summarizer, Block block, int minimum, CancellationToken cancellationToken)
     {
         var originalTokens = Tokens(block.Text);
-        if (originalTokens < options.MinToolResultTokens)
+        if (originalTokens < minimum)
         {
             return null;
         }
@@ -364,7 +403,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             // A failed summary must not break the chat: the block gets the stub, which loses nothing, since the full
             // text is in the store either way.
             options.Metrics.SummaryFailed();
-            return TryCompress(block);
+            return TryCompress(block, minimum);
         }
 
         var summary = WrittenSummary(block, written);
@@ -372,7 +411,7 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
         if (written.Length == 0 || saved <= 0)
         {
             options.Metrics.SummaryFailed();
-            return TryCompress(block);
+            return TryCompress(block, minimum);
         }
 
         options.Metrics.Summarized();
@@ -388,10 +427,18 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     /// <summary>Consecutive old text messages, from index <paramref name="Start"/>, <paramref name="Count"/> of them.</summary>
     internal sealed record Block(int Start, int Count, string Text, string Id, string First, string Last);
 
-    internal List<Block> FindBlocks(IReadOnlyList<ChatMessage> history)
+    internal List<Block> FindBlocks(IReadOnlyList<ChatMessage> history, bool lastResort = false)
     {
         var blocks = new List<Block>();
         var protectedFrom = Math.Max(0, history.Count - options.KeepRecentMessages);
+        if (lastResort)
+        {
+            // Everything before the current turn, which starts at the user's last message (or is the last message,
+            // when there is no user message). A turn longer than KeepRecentMessages has its older messages compressed
+            // too, all but the user's message that opened it.
+            protectedFrom = Math.Max(protectedFrom, CurrentTurn(history));
+        }
+
         var text = new StringBuilder();
         var start = -1;
         var count = 0;
@@ -410,9 +457,12 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             count = 0;
         }
 
+        // The user's last message opens the current turn and is what the model is answering. It is never compressed,
+        // even when the turn has grown longer than KeepRecentMessages.
+        var currentTurn = CurrentTurn(history);
         for (var i = 0; i < protectedFrom; i++)
         {
-            if (PlainText(history[i]) is not { } messageText)
+            if (i == currentTurn || PlainText(history[i], lastResort) is not { } messageText)
             {
                 Close();
                 continue;
@@ -438,14 +488,33 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
             }
         }
 
-        // What is left is the block still growing: the next messages may join it, so it is not ready.
+        // What is left is the block still growing: the next messages may join it, so it is not ready. As a last
+        // resort it is compressed too, even though it will change when the next messages join it.
+        if (lastResort)
+        {
+            Close();
+        }
+
         return blocks;
     }
 
-    private (CompressedResult Entry, int Saved)? TryCompress(Block block)
+    private static int CurrentTurn(IReadOnlyList<ChatMessage> history)
+    {
+        for (var i = history.Count - 1; i >= 0; i--)
+        {
+            if (history[i].Role == ChatRole.User)
+            {
+                return i;
+            }
+        }
+
+        return Math.Max(0, history.Count - 1);
+    }
+
+    private (CompressedResult Entry, int Saved)? TryCompress(Block block, int minimum)
     {
         var originalTokens = Tokens(block.Text);
-        if (originalTokens < options.MinToolResultTokens)
+        if (originalTokens < minimum)
         {
             return null;
         }
@@ -505,15 +574,23 @@ internal sealed class ConversationCompressor(ContextManagementOptions options)
     }
 
     /// <summary>The text of a user or assistant message made only of text, or null if it is anything else.</summary>
-    private static string? PlainText(ChatMessage message)
+    // As a last resort, a message with an image or a file counts too: the attachment becomes a mark in the text. It
+    // cannot be restored, but the words around it can, and the model knows something was there.
+    private static string? PlainText(ChatMessage message, bool lastResort)
     {
         if ((message.Role != ChatRole.User && message.Role != ChatRole.Assistant) || message.Contents.Count == 0
-            || !message.Contents.All(content => content is TextContent))
+            || !message.Contents.All(content => content is TextContent || (lastResort && content is DataContent or UriContent)))
         {
             return null;
         }
 
-        var text = string.Concat(message.Contents.Cast<TextContent>().Select(content => content.Text));
+        var text = string.Concat(message.Contents.Select(content => content switch
+        {
+            TextContent textContent => textContent.Text,
+            DataContent data => $"[{data.MediaType} attachment, not kept]",
+            UriContent uri => $"[{uri.MediaType} at {uri.Uri}]",
+            _ => "",
+        }));
         return string.IsNullOrWhiteSpace(text) ? null : text;
     }
 

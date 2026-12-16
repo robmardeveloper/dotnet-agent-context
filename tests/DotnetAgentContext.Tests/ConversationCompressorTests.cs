@@ -35,6 +35,105 @@ public class ConversationCompressorTests
     private static bool IsSummary(ChatMessage message) => message.Text.StartsWith("[ctx-", StringComparison.Ordinal);
 
     [Fact]
+    public async Task CompactLastResort_RecentMessagesOverTheLimit_CompressesThemButNotTheCurrentTurn()
+    {
+        // Every message is recent, so the usual pass cannot touch any of them.
+        var options = Options();
+        options.KeepRecentMessages = 100;
+        var history = Chat(40);
+        history.Add(new ChatMessage(ChatRole.User, "And the last question?"));
+        var compressor = new ConversationCompressor(options);
+
+        var usual = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+        var result = await compressor.CompactLastResortAsync(history, null, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, usual.NewlyCompressed);
+        Assert.True(usual.TokensAfter > options.MaxContextTokens);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        Assert.Same(history[^1], result.Messages[^1]);
+        Assert.Equal(ChatRole.System, result.Messages[0].Role);
+    }
+
+    [Fact]
+    public async Task CompactLastResort_BlocksBelowTheMinimumSize_AreCompressedToo()
+    {
+        // Every block is below the minimum size, which only keeps small blocks whole while there is room.
+        var options = Options();
+        options.KeepRecentMessages = 100;
+        options.MinToolResultTokens = 1_000_000;
+        var history = Chat(40);
+        history.Add(new ChatMessage(ChatRole.User, "And the last question?"));
+
+        var result = await new ConversationCompressor(options).CompactLastResortAsync(history, null, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        Assert.Same(history[^1], result.Messages[^1]);
+    }
+
+    [Fact]
+    public async Task CompactLastResort_TurnLongerThanTheRecentMessages_NeverCompressesTheUsersMessage()
+    {
+        // A long tool loop: the user's message is now far more than KeepRecentMessages back. The assistant's remarks
+        // between the tool calls may go, the question it is working on may not.
+        var options = Options();
+        // Too small to reach, so everything that may be compressed is.
+        options.MaxContextTokens = 500;
+        var history = Chat(4);
+        var question = new ChatMessage(ChatRole.User, "Fix the failing build. " + new string('q', 3_000));
+        history.Add(question);
+        for (var i = 1; i <= 12; i++)
+        {
+            history.Add(new ChatMessage(ChatRole.Assistant, $"Step {i}: " + new string('s', 600)));
+            history.Add(new ChatMessage(ChatRole.Assistant,
+                [new FunctionCallContent($"call-{i}", "run_tests", new Dictionary<string, object?> { ["step"] = i })]));
+            history.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", "ok")]));
+        }
+
+        var result = await new ConversationCompressor(options).CompactLastResortAsync(
+            history, null, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Contains(result.Messages, message => ReferenceEquals(message, question));
+        Assert.True(result.NewlyCompressed > 0);
+    }
+
+    [Fact]
+    public async Task CompactLastResort_WithoutWrittenSummaries_MakesStubsAndNeverCallsTheSummarizer()
+    {
+        var summarizer = new FakeSummarizer(FirstWords);
+        var options = Options();
+        options.KeepRecentMessages = 100;
+        options.MessageSummarizer = summarizer;
+        var history = Chat(40);
+        history.Add(new ChatMessage(ChatRole.User, "And the last question?"));
+
+        var result = await new ConversationCompressor(options).CompactLastResortAsync(
+            history, null, writeSummaries: false, TestContext.Current.CancellationToken);
+
+        Assert.Empty(summarizer.Requests);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        Assert.Contains(result.Messages, message => message.Text.Contains("earlier messages compressed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Compact_WithoutSummarizer_ManyStubsAreMergedSoTheHistoryFits()
+    {
+        // So many blocks that their stubs alone are over the limit: they are merged into notes of eight.
+        var options = Options();
+        options.MaxContextTokens = 3_000;
+        options.CompressInBlocksOf = 500;
+        var history = Chat(600);
+        var compressor = new ConversationCompressor(options);
+
+        var result = await compressor.CompactAsync(history, null, TestContext.Current.CancellationToken);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var group = Assert.IsType<ChatMessage>(result.Messages.First(m => m.Text.Contains("in 8 parts", StringComparison.Ordinal)));
+        var id = group.Text[1..group.Text.IndexOf(']', StringComparison.Ordinal)];
+        // The note gives back the stubs it was made from, and each stub its messages.
+        Assert.StartsWith("[ctx-", ContextTools.Restore(options, id), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Compact_UnderTheLimit_ChangesNothing()
     {
         var history = Chat(10);
@@ -313,7 +412,7 @@ public class ConversationCompressorTests
         Assert.Contains("message 000", parts, StringComparison.Ordinal);
         Assert.Contains("message 012", parts, StringComparison.Ordinal);
         var blockId = parts[1..13];
-        var messages = ContextTools.Restore(options, blockId);
+        var messages = RestoreParts.All(options, blockId);
         Assert.Contains("user: message 000", messages, StringComparison.Ordinal);
         Assert.Contains("assistant: message 003", messages, StringComparison.Ordinal);
 

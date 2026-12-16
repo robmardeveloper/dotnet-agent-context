@@ -243,7 +243,7 @@ public class ToolResultCompressorTests
 
         var content = Argument(Calls(result.Messages)[0], "content");
         var id = content[1..content.IndexOf(']', StringComparison.Ordinal)];
-        var restored = ContextTools.Restore(options, id);
+        var restored = RestoreParts.All(options, id);
         Assert.Contains("--- path ---\nsrc/File1.cs", restored, StringComparison.Ordinal);
         Assert.Contains("--- content ---\n" + BigResult, restored, StringComparison.Ordinal);
         Assert.Contains($"[{id}] line 5:", ContextTools.Search(options, "line 002"), StringComparison.Ordinal);
@@ -309,7 +309,7 @@ public class ToolResultCompressorTests
         Assert.Equal(compressed.OrderByDescending(c => c), compressed);
         // Nothing is lost: each compressed result can be restored in full.
         var summary = texts[0];
-        Assert.Equal(BigResult, ContextTools.Restore(options, summary[1..summary.IndexOf(']', StringComparison.Ordinal)]));
+        Assert.Equal(BigResult, RestoreParts.All(options, summary[1..summary.IndexOf(']', StringComparison.Ordinal)]));
         // The caller's history is not changed.
         Assert.All(ResultTexts(history), t => Assert.Equal(BigResult, t));
     }
@@ -326,15 +326,162 @@ public class ToolResultCompressorTests
     }
 
     [Fact]
-    public void CompactRecent_NewestResultAloneOverTheLimit_StaysWhole()
+    public void CompactRecent_NewestResultAloneOverTheLimit_IsCompressedAndCanBeReadInParts()
     {
-        // The one case left over the limit: the result the model has just received is bigger than the limit itself.
+        // The result the model has just received is bigger than the limit itself. It is compressed too, and the model
+        // reads it back in parts with context_restore.
+        var options = Options();
         var huge = string.Join("\n", Enumerable.Repeat(BigResult, 6));
         var history = ParallelHistory(1, huge);
+
+        var result = new ToolResultCompressor(options).CompactRecent(history, null);
+
+        Assert.Equal(1, result.NewlyCompressed);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var summary = Assert.Single(ResultTexts(result.Messages));
+        Assert.Equal(huge, options.Store.Find(summary[1..summary.IndexOf(']', StringComparison.Ordinal)])!.Original);
+    }
+
+    [Fact]
+    public void CompactRecent_WithoutTheNewest_LeavesTheNewestWhole()
+    {
+        var huge = string.Join("\n", Enumerable.Repeat(BigResult, 6));
+
+        var result = new ToolResultCompressor(Options()).CompactRecent(ParallelHistory(1, huge), null, includeNewest: false);
+
+        Assert.Equal(0, result.NewlyCompressed);
+        Assert.Equal(huge, Assert.Single(ResultTexts(result.Messages)));
+    }
+
+    [Fact]
+    public void CompactRecent_NewestIsAPartReadBackWithRestore_StaysWhole()
+    {
+        // Compressing it again would send the model in a loop: restore, compressed, restore again.
+        var huge = string.Join("\n", Enumerable.Repeat(BigResult, 6));
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.User, "What did the log say?"),
+            new(ChatRole.Assistant, [new FunctionCallContent("call-1", ContextTools.RestoreName, new Dictionary<string, object?> { ["id"] = "ctx-00000001" })]),
+            new(ChatRole.Tool, [new FunctionResultContent("call-1", huge)]),
+        };
 
         var result = new ToolResultCompressor(Options()).CompactRecent(history, null);
 
         Assert.Equal(0, result.NewlyCompressed);
         Assert.Equal(huge, Assert.Single(ResultTexts(result.Messages)));
+    }
+
+    // 400 characters: below the minimum size, so only the last step can make it smaller.
+    private static readonly string SmallResult = string.Join("\n", Enumerable.Range(1, 8).Select(i => $"row {i} ".PadRight(49, 'y')));
+
+    [Fact]
+    public void CompactToNotes_ResultsOfTheCurrentRound_BecomeOneLineAndTheNewestStaysWhole()
+    {
+        var options = Options();
+        options.MaxContextTokens = 2_000;
+        options.CompressInBlocksOf = 500;
+        var history = ParallelHistory(20, SmallResult);
+
+        var result = new ToolResultCompressor(options).CompactToNotes(history, null);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var texts = ResultTexts(result.Messages);
+        Assert.Equal(20, texts.Count);
+        Assert.Equal(SmallResult, texts[^1]);
+        var note = texts[0];
+        Assert.DoesNotContain('\n', note);
+        Assert.Contains("taken out to make room", note, StringComparison.Ordinal);
+        Assert.Equal(SmallResult, ContextTools.Restore(options, note[1..note.IndexOf(']', StringComparison.Ordinal)]));
+    }
+
+    [Fact]
+    public void CompactToNotes_RoundFromAnEarlierTurn_IsTakenOutAndCanBeRestored()
+    {
+        // The round was answered in an earlier turn, so even its newest result can go. A long new question leaves no
+        // room for the round, not even as one line per result.
+        var options = Options();
+        options.MaxContextTokens = 4_000;
+        var history = ParallelHistory(20, SmallResult);
+        history.Add(new ChatMessage(ChatRole.Assistant, "You replaced 20 items."));
+        history.Add(new ChatMessage(ChatRole.User, new string('q', 8_000)));
+
+        var result = new ToolResultCompressor(options).CompactToNotes(history, null);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        Assert.Empty(ResultTexts(result.Messages));
+        var note = Assert.Single(result.Messages, m => m.Text.StartsWith("[Earlier tool work", StringComparison.Ordinal));
+        Assert.Contains("20 calls", note.Text, StringComparison.Ordinal);
+        var id = note.Text[(note.Text.LastIndexOf("ctx-", StringComparison.Ordinal))..][..12];
+        Assert.Equal(SmallResult, ContextTools.Restore(options, id));
+        Assert.Same(history[^1], result.Messages[^1]);
+    }
+
+    [Fact]
+    public void CompactToNotes_CallsWithSmallArguments_KeepTheirArgumentsInTheStore()
+    {
+        // Each argument is below the minimum size, so it was never stored. Taking the round out must not lose it.
+        var options = Options();
+        var calls = Enumerable.Range(1, 20).Select(i => $"content of file {i:D2} " + new string('c', 560)).ToList();
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.User, "Write the files."),
+            new(ChatRole.Assistant, [.. calls.Select((content, i) => (AIContent)new FunctionCallContent(
+                $"call-{i}", "write_file", new Dictionary<string, object?> { ["path"] = $"f{i}.txt", ["content"] = content }))]),
+        };
+        history.AddRange(calls.Select((_, i) => new ChatMessage(ChatRole.Tool, [new FunctionResultContent($"call-{i}", "ok")])));
+        history.Add(new ChatMessage(ChatRole.Assistant, "Done."));
+        history.Add(new ChatMessage(ChatRole.User, new string('q', 8_000)));
+
+        var result = new ToolResultCompressor(options).CompactToNotes(history, null);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var note = Assert.Single(result.Messages, m => m.Text.StartsWith("[Earlier tool work", StringComparison.Ordinal)).Text;
+        var marker = "with id \"";
+        var at = note.IndexOf(marker, StringComparison.Ordinal) + marker.Length;
+        var restored = RestoreParts.All(options, note[at..note.IndexOf('"', at)]);
+        Assert.All(calls, content => Assert.Contains(content, restored, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CompactToNotes_SearchResults_PointToThemselvesNotToTheirFirstHit()
+    {
+        // The answer of context_search starts with the id of its first hit. Its note must give back the answer.
+        var options = Options();
+        options.MaxContextTokens = 1_500;
+        options.Store.Save(new CompressedResult("ctx-00000001", "read_file", "the file", "[ctx-00000001] summary"));
+        var answer = string.Join('\n', Enumerable.Range(1, 8).Select(i => $"[ctx-00000001] line {i}: " + new string('h', 40)));
+        var history = ParallelHistory(20, answer);
+
+        var result = new ToolResultCompressor(options).CompactToNotes(history, null);
+
+        Assert.True(result.TokensAfter <= options.MaxContextTokens);
+        var notes = ResultTexts(result.Messages).Where(text => text != answer).ToList();
+        Assert.Equal(19, notes.Count);
+        Assert.All(notes, note =>
+        {
+            Assert.DoesNotContain("ctx-00000001", note, StringComparison.Ordinal);
+            Assert.Equal(answer, ContextTools.Restore(options, note[1..note.IndexOf(']', StringComparison.Ordinal)]));
+        });
+    }
+
+    [Fact]
+    public void CompactToNotes_ResultThatStartsLikeAnIdButNeverClosesIt_IsTakenOutLikeAnyOther()
+    {
+        var options = Options();
+        options.MaxContextTokens = 4_000;
+        // Four characters per token from the start, so the sizes are easy to follow.
+        options.TokenCounter = new EstimatingTokenCounter(1);
+        // Shorter than its one-line note, so it reaches the step that takes the round out as it is.
+        var odd = "[ctx-oops";
+        var history = ParallelHistory(40, odd);
+        history.Add(new ChatMessage(ChatRole.Assistant, "Read."));
+        history.Add(new ChatMessage(ChatRole.User, new string('q', 14_000)));
+
+        var result = new ToolResultCompressor(options).CompactToNotes(history, null);
+
+        Assert.True(result.TokensBefore > options.MaxContextTokens);
+        Assert.True(result.TokensAfter <= options.MaxContextTokens, $"{result.TokensBefore} to {result.TokensAfter}");
+        var note = Assert.Single(result.Messages, m => m.Text.StartsWith("[Earlier tool work", StringComparison.Ordinal)).Text;
+        Assert.Equal(odd, ContextTools.Restore(options, note[note.LastIndexOf("ctx-", StringComparison.Ordinal)..][..12]));
     }
 }

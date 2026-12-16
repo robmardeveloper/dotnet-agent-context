@@ -46,7 +46,8 @@ IChatClient client = new ChatClientBuilder(model)
 
 **The order matters.** In a `ChatClientBuilder` the first thing added is the outermost. Context management goes
 after `UseFunctionInvocation`, so it sees every round trip of the tool loop, which is where the results pile up.
-The other way round it would only see the first call of each turn. A test checks this.
+The other way round it would only see the first call of each turn, so building it that way throws an
+`ArgumentException` that says how to fix the order.
 
 `context.Tools` are the two tools the model uses to get things back. The context layer adds them to every
 request, and the tool loop has to know them to run them.
@@ -83,8 +84,12 @@ show what each of these settings is worth.
    Long arguments of old tool calls (a whole file passed to `write_file`) are compressed the same way.
    The summary is built without calling any model, so it costs nothing.
 3. **Get it back.** Two tools are added for the model:
-   - `context_restore(id)` returns the full text.
-   - `context_search(query)` finds lines in everything that was compressed.
+   - `context_restore(id, fromLine, fromColumn)` returns the full text, in parts of at most a quarter of
+     `MaxContextTokens`, counted with the counter in use. Each part says which lines it holds and how to ask for the
+     next, so reading back a huge result never fills the context by itself. A single line longer than a part, such as
+     minified JSON, comes in pieces, and `fromColumn` says where the next piece starts.
+   - `context_search(query)` finds lines in everything that was compressed. With an empty query it lists the 50 most
+     recent items and says how many there are in all.
 4. **Keep the cache.** Providers bill a repeated prefix at a tenth of the price. A summary is always the same for
    the same result, and it compresses in blocks, so the prefix changes once per block and not on every turn.
 5. **Old messages, with `CompressOldMessages`.** Old user and assistant messages are compressed in blocks of about
@@ -96,7 +101,60 @@ show what each of these settings is worth.
    its block. The model gets the exact words without having to decide to search, and can restore the block behind a
    line if it needs more.
 7. **Metrics.** OpenTelemetry counters and histograms under the meter `DotnetAgentContext`: tokens before and after,
-   tokens saved, compressions, restores and searches.
+   tokens saved, compressions, restores and searches, and `context.over_limit` for the requests that did not fit
+   (see below). That counter has a tag `source`: `estimate` before sending, `reported` when the provider's figure
+   comes back over. A request can count once with each.
+
+Images count as 1,600 tokens each, whatever their size, which is about what a large image costs with the main
+providers. PDF and audio attachments are not counted.
+
+## What it guarantees
+
+**Every request the model receives fits `MaxContextTokens` by the library's count, or it is signalled.**
+
+When the usual compression is not enough, a last resort runs, in this order, and stops as soon as the history fits:
+
+1. The recent tool results are compressed, except the newest.
+2. With `CompressOldMessages`, the recent messages are compressed too, up to the user's last message, small blocks
+   included.
+3. The newest result is compressed, unless it is a part read back with `context_restore`. The model reads it back
+   in parts.
+4. Every result but the newest becomes one line with its id. Then the oldest rounds of tool calls are replaced by one
+   note with the ids of their results and one id that gives the calls with their arguments.
+5. With `CompressOldMessages`, one more pass over the conversation, now that the tool rounds no longer split it into
+   small pieces. This pass makes stubs only and never calls the `MessageSummarizer`: the notes it works on change on
+   every request, so a written summary would be paid for and not reused.
+
+Nothing written is lost at any step: every original stays in the store, and every id the model sees leads to it with
+`context_restore`, in parts if it is long. The one exception is images and files in old messages, which the last
+resort replaces with a mark saying what was there. The price is the prompt cache and the store. These steps change
+recent messages, so the requests where they act read less of the cache, and the store keeps a new copy of what they
+compress each time.
+
+What is never compressed: the instructions, the tool definitions, the user's last message, and the newest tool
+result of the current turn when it is a part read back with `context_restore`. If they alone are over the limit, the
+request goes over. Then:
+
+- The counter `context.over_limit` goes up, with the tag `source` set to `estimate`.
+- With `ThrowWhenOverLimit = true`, the library throws `ContextLimitExceededException` instead, with the figures,
+  and sends nothing.
+- If the model then reports more input tokens than the limit, the same counter goes up with `source` set to
+  `reported`.
+
+**Conversations fit only with `CompressOldMessages`.** Without it, user and assistant messages are never compressed,
+so a long chat goes over the limit and is signalled.
+
+**How it is checked.** Besides the unit tests, where each fix has a test that fails without it, 300 random
+conversations run on every build, each from a fixed seed so a failure can be replayed. The limits and settings are
+random, and a third of the conversations with `CompressOldMessages` have a model writing summaries. There are long
+messages, images, rounds of up to 30 tool calls at once, results from empty to bigger than the limit, single lines
+longer than a whole part, and the model reading back with `context_restore`. On every request the test checks
+that the user's last message arrives whole and that every id the model sees is in the store. At the end it reads
+back everything stored, part after part, and compares it with the original. With `CompressOldMessages` on, 16 of
+3,801 requests went over the limit. In each of those, the instructions, the tools and the current turn took more than nine tenths of the
+limit by themselves, and the test fails if that is not the case.
+
+The count is the library's estimate, not the provider's tokenizer. See the limits below.
 
 ## The measurement
 
@@ -290,15 +348,14 @@ with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which co
 
 ## Limits
 
-- **What can still go over the limit.** The library keeps the last `KeepRecentToolResults` results whole, because
-  the model is using them. When that does not fit, they are compressed too, oldest first, except the newest one. So
-  a request goes over the limit only when what cannot be compressed is bigger than the limit: the newest result, the
-  last `KeepRecentMessages` messages and the summaries themselves (12 lines of each result, so dozens of large
-  results in one turn can still fill it). In task 06 one test log was about 34,000 tokens, more than the whole 20,000 token limit. So
-  requests went over the limit with the library (up to 53k) and with truncation (up to 41k). Logs full of paths take
-  about 1.8 characters per token, not 4, so the estimate also falls short until it calibrates.
-- **Many tools at once can loop.** If the model asks for several large results in one round and they do not fit,
-  all but the newest reach it as summaries. It can restore them one by one, at the cost of more calls.
+- **A single huge result goes over in a task with a small limit.** In task 06 one test log was about 34,000 tokens,
+  more than the whole 20,000 token limit, and the requests went over with the library (up to 53k) and with
+  truncation (up to 41k). The measurement ran before the last resort above. With it, that log reaches the model as a
+  summary that it reads back in parts, which the unit tests check but the paid measurement has not been run again for.
+- **Restores can go round in circles.** A part read back is kept only while it is the newest result. If the model
+  asks for several large results at once, or reads a part and then calls another tool near the limit, what it read
+  can be compressed again, and it may ask for it again. Each restore costs a call, and nothing stops a model that
+  keeps asking.
 - **Hidden reasoning is not managed.** With extended thinking on, the model's reasoning blocks travel with the
   history inside the tool loop, about 1,100 tokens each, and the library cannot see or compress them. The
   measurement turns thinking off for that reason.
@@ -306,12 +363,13 @@ with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which co
 - **The search finds words, not meanings.** It ranks lines with BM25 and light stemming. A question worded
   differently from its answer is not found. Most memory systems add embeddings.
 - **The token count is an estimate.** It comes from characters and corrects itself with the usage the model reports,
-  and recalled lines are added after it. In the long conversation runs, 4 requests of 500 went over the 48,000 limit,
+  and only learns the real figure after each response. In the long conversation runs, 4 requests of 500 went over the 48,000 limit,
   the largest by 2.4%. If going over by a few percent is not acceptable, set `MaxContextTokens` a little below the
   real limit, or plug in an exact `ITokenCounter`.
-- **A restore can cost the cache.** `context_restore` brings back a whole block. If that takes the history over the
-  limit again, one more block is compressed and that call does not read the cache.
-- **Small results are not compressed.** Below `MinToolResultTokens` (500 by default) a summary would save little.
+- **A restore can cost the cache.** `context_restore` brings back up to a quarter of the limit. If that takes the
+  history over the limit again, one more block is compressed and that call does not read the cache.
+- **Small results are not compressed** while there is room. Below `MinToolResultTokens` (500 by default) a summary
+  would save little. Only the last resort makes them smaller.
 - **Tool result summaries are mechanical.** They say what the result was and how long, not what it means. Only old
   messages get summaries written by a model.
 - **Merged summaries lose detail.** When old summaries are merged to fit the limit, single facts are the first to go.

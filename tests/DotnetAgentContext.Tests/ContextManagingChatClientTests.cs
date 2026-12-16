@@ -158,4 +158,119 @@ public class ContextManagingChatClientTests
         public void Observe(IEnumerable<ChatMessage> messages, ChatOptions? options, long actualInputTokens) =>
             ObservedHistoryLengths.Add(messages.Count());
     }
+
+    [Fact]
+    public void Constructor_ToolLoopInsideTheContextClient_ThrowsAndSaysWhatToChange()
+    {
+        using var fake = new FakeChatClient();
+        using var loop = new FunctionInvokingChatClient(fake);
+
+        var error = Assert.Throws<ArgumentException>(() => new ContextManagingChatClient(loop));
+
+        Assert.Equal("innerClient", error.ParamName);
+        Assert.Contains("UseFunctionInvocation before UseContextManagement", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Builder_ToolLoopOutsideTheContextClient_IsAccepted()
+    {
+        using var fake = new FakeChatClient();
+
+        using var client = new ChatClientBuilder(fake).UseFunctionInvocation().UseContextManagement().Build();
+
+        Assert.NotNull(client.GetService<ContextManagingChatClient>());
+    }
+
+    private static ChatMessage[] TooBigToCompress => [new(ChatRole.User, new string('a', 40_000))];
+
+    [Fact]
+    public async Task GetResponseAsync_OverTheLimitWithNothingLeftToCompress_IsSentAndCounted()
+    {
+        var options = new ContextManagementOptions { MaxContextTokens = 4_000, CompressInBlocksOf = 1_000, InjectTools = false };
+        var totals = ListenToOverLimit(options.Metrics);
+        using var fake = new FakeChatClient { InputTokens = _ => 12_000 };
+        using var client = new ContextManagingChatClient(fake, options);
+
+        await client.GetResponseAsync(TooBigToCompress, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Single(fake.Received);
+        Assert.Equal(1, totals.GetValueOrDefault("estimate"));
+        Assert.Equal(1, totals.GetValueOrDefault("reported"));
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_OverTheLimitAndAskedToThrow_ThrowsWithTheFiguresAndSendsNothing()
+    {
+        var options = new ContextManagementOptions { MaxContextTokens = 4_000, CompressInBlocksOf = 1_000, InjectTools = false, ThrowWhenOverLimit = true };
+        using var fake = new FakeChatClient();
+        using var client = new ContextManagingChatClient(fake, options);
+
+        var error = await Assert.ThrowsAsync<ContextLimitExceededException>(() =>
+            client.GetResponseAsync(TooBigToCompress, cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Empty(fake.Received);
+        Assert.Equal(4_000, error.Limit);
+        Assert.Equal(options.TokenCounter.CountTokens(TooBigToCompress), error.Tokens);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_WithinTheLimit_IsNotCountedAsOver()
+    {
+        var options = new ContextManagementOptions { InjectTools = false, ThrowWhenOverLimit = true };
+        var totals = ListenToOverLimit(options.Metrics);
+        using var fake = new FakeChatClient { InputTokens = _ => 100 };
+        using var client = new ContextManagingChatClient(fake, options);
+
+        await client.GetResponseAsync(History, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Empty(totals);
+    }
+
+    [Fact]
+    public async Task GetResponseAsync_LongRecentConversation_FitsByCompressingRecentMessages()
+    {
+        // KeepRecentMessages covers the whole conversation, so only the last resort can make it fit.
+        var options = new ContextManagementOptions
+        {
+            MaxContextTokens = 6_000, CompressInBlocksOf = 2_000, CompressOldMessages = true, KeepRecentMessages = 100,
+            MessageBlockCharacters = 4_000, InjectTools = false, ThrowWhenOverLimit = true,
+        };
+        var history = Enumerable.Range(0, 40)
+            .Select(i => new ChatMessage(i % 2 == 0 ? ChatRole.User : ChatRole.Assistant, $"message {i} " + new string('x', 1_000)))
+            .Append(new ChatMessage(ChatRole.User, "And now?"))
+            .ToList();
+        using var fake = new FakeChatClient();
+        using var client = new ContextManagingChatClient(fake, options);
+
+        await client.GetResponseAsync(history, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.True(options.TokenCounter.CountTokens(fake.Received[0]) <= options.MaxContextTokens);
+        Assert.Equal("And now?", fake.Received[0][^1].Text);
+    }
+
+    private static Dictionary<string, long> ListenToOverLimit(ContextMetrics metrics)
+    {
+        var totals = new Dictionary<string, long>();
+        var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Meter == metrics.Meter && instrument.Name == "context.over_limit")
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "source")
+                {
+                    var source = (string)tag.Value!;
+                    totals[source] = totals.GetValueOrDefault(source) + value;
+                }
+            }
+        });
+        listener.Start();
+        return totals;
+    }
 }

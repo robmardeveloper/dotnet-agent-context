@@ -86,7 +86,10 @@ public sealed class CodingAgentTests : IDisposable
         Assert.Equal(1, result.Restores);
         Assert.NotNull(restoredId);
         var restored = model.Received[^1].SelectMany(m => m.Contents).OfType<FunctionResultContent>().Last();
-        Assert.Contains("line 400 of a long file", restored.Result?.ToString(), StringComparison.Ordinal);
+        // The file is bigger than a part at this limit: the first part comes back and says where the next starts.
+        var text = restored.Result?.ToString();
+        Assert.Contains("// line 1 of a long file", text, StringComparison.Ordinal);
+        Assert.Contains($"Call context_restore with id \"{restoredId}\" and fromLine ", text, StringComparison.Ordinal);
     }
 
     [Fact]

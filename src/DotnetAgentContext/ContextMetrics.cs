@@ -19,6 +19,7 @@ public sealed class ContextMetrics : IDisposable
     private readonly Counter<long> searches;
     private readonly Counter<long> summaries;
     private readonly Counter<long> recalled;
+    private readonly Counter<long> overLimit;
 
     /// <summary>Creates the instruments, on a meter from <paramref name="meterFactory"/> if there is one.</summary>
     public ContextMetrics(IMeterFactory? meterFactory = null)
@@ -31,6 +32,7 @@ public sealed class ContextMetrics : IDisposable
         restores = Meter.CreateCounter<long>("context.restores", "{call}", "Calls to context_restore. Tag found says if the id existed.");
         searches = Meter.CreateCounter<long>("context.searches", "{call}", "Calls to context_search.");
         summaries = Meter.CreateCounter<long>("context.summaries", "{block}", "Blocks of old messages sent to the summarizer. Tag ok says if a summary came back and was used.");
+        overLimit = Meter.CreateCounter<long>("context.over_limit", "{request}", "Requests over MaxContextTokens. Tag source is estimate (counted before sending, after every compression) or reported (the input tokens the provider reported).");
         recalled = Meter.CreateCounter<long>("context.recalled.lines", "{line}", "Lines of compressed text added to the user's last message by RecallLines.");
     }
 
@@ -53,6 +55,8 @@ public sealed class ContextMetrics : IDisposable
     }
 
     internal void Restored(bool found) => restores.Add(1, new KeyValuePair<string, object?>("found", found));
+
+    internal void OverLimit(string source) => overLimit.Add(1, new KeyValuePair<string, object?>("source", source));
 
     internal void Searched() => searches.Add(1);
 

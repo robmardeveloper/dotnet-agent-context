@@ -9,7 +9,8 @@ namespace DotnetAgentContext;
 /// response (<see cref="Observe"/>). After a few responses the estimate follows the model actually in use.
 /// </summary>
 /// <remarks>
-/// Images, audio and other binary content are not counted. Thread safe: one instance can serve many requests.
+/// Each image counts as <see cref="ImageTokens"/> before the correction, whatever its size. Audio, PDFs and other
+/// binary content are not counted. Thread safe: one instance can serve many requests.
 /// </remarks>
 public sealed class EstimatingTokenCounter : ITokenCounter
 {
@@ -21,6 +22,12 @@ public sealed class EstimatingTokenCounter : ITokenCounter
 
     /// <summary>Tokens a provider adds around each tool definition.</summary>
     public const int TokensPerTool = 10;
+
+    /// <summary>
+    /// What one image counts. Providers charge by size, and a large image costs about this much on the main ones
+    /// (they scale it down first), so the estimate errs on the high side for small images.
+    /// </summary>
+    public const int ImageTokens = 1_600;
 
     /// <summary>The correction never goes outside this range, so one strange response cannot wreck the estimate.</summary>
     public const double MinimumCorrection = 0.5, MaximumCorrection = 3;
@@ -130,8 +137,12 @@ public sealed class EstimatingTokenCounter : ITokenCounter
         TextReasoningContent reasoning => reasoning.Text.Length,
         FunctionCallContent call => call.Name.Length + Json(call.Arguments).Length,
         FunctionResultContent result => result.Result is string text ? text.Length : Json(result.Result).Length,
+        DataContent data when data.HasTopLevelMediaType("image") => ImageCharacters,
+        UriContent uri when uri.HasTopLevelMediaType("image") => ImageCharacters,
         _ => 0,
     };
+
+    private const int ImageCharacters = (int)(ImageTokens * CharactersPerToken);
 
     private static int ToolCharacters(AITool tool)
     {

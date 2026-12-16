@@ -123,4 +123,15 @@ public class EstimatingTokenCounterTests
     [InlineData(3.5)]
     public void New_InitialCorrectionOutOfRange_IsRejected(double initial) =>
         Assert.Throws<ArgumentOutOfRangeException>(() => new EstimatingTokenCounter(initial));
+
+    [Fact]
+    public void CountTokens_Image_CountsTheFixedFigureWhateverItsSize()
+    {
+        var counter = new EstimatingTokenCounter(1);
+        ChatMessage[] withImage = [new(ChatRole.User, [new DataContent(new byte[10], "image/png"), new UriContent("https://example.com/a.jpg", "image/jpeg")])];
+        ChatMessage[] withAudio = [new(ChatRole.User, [new DataContent(new byte[10_000], "audio/wav")])];
+
+        Assert.Equal((2 * EstimatingTokenCounter.ImageTokens) + EstimatingTokenCounter.TokensPerMessage, counter.CountTokens(withImage));
+        Assert.Equal(EstimatingTokenCounter.TokensPerMessage, counter.CountTokens(withAudio));
+    }
 }

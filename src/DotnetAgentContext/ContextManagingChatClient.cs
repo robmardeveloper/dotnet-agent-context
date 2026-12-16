@@ -16,11 +16,25 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     private readonly ToolResultCompressor compressor;
 
     /// <summary>Wraps <paramref name="innerClient"/>.</summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="innerClient"/> holds a tool loop (<see cref="FunctionInvokingChatClient"/>), so the results it
+    /// adds would never be compressed. The tool loop goes outside: <c>UseFunctionInvocation</c> before
+    /// <c>UseContextManagement</c>.
+    /// </exception>
     public ContextManagingChatClient(IChatClient innerClient, ContextManagementOptions? options = null)
         : base(innerClient)
     {
         this.options = options ?? new ContextManagementOptions();
         this.options.Validate();
+        if (innerClient.GetService(typeof(FunctionInvokingChatClient)) is not null)
+        {
+            // Inside it, this client would see only the first request of each tool loop, and the results the loop
+            // adds would never be compressed.
+            throw new ArgumentException(
+                "The tool loop (FunctionInvokingChatClient) is inside the context client, so the results it adds would never be compressed. Call UseFunctionInvocation before UseContextManagement in the builder, so the context client sits inside the loop.",
+                nameof(innerClient));
+        }
+
         compressor = new ToolResultCompressor(this.options);
         conversationCompressor = this.options.CompressOldMessages ? new ConversationCompressor(this.options) : null;
     }
@@ -82,18 +96,61 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
                 compaction.NewlyCompressed + conversation.NewlyCompressed, compaction.Reused + conversation.Reused);
         }
 
+        // Still over after the old results and messages: the last resort, in order, until it fits. The recent results
+        // other than the newest, then the recent messages up to the user's last one, then the newest result (unless
+        // it is a part read back with context_restore, already as small as the tool makes it), then every result but
+        // the newest down to one line, and at the very end the oldest rounds of tool work down to one note.
         if (compaction.TokensAfter > this.options.MaxContextTokens)
         {
-            // Still over after the old results and messages: the recent results give way too, except the newest.
-            var recent = compressor.CompactRecent(compaction.Messages, chatOptions);
-            compaction = new Compaction(recent.Messages, compaction.TokensBefore, recent.TokensAfter,
-                compaction.NewlyCompressed + recent.NewlyCompressed, compaction.Reused);
+            compaction = Then(compaction, compressor.CompactRecent(compaction.Messages, chatOptions, includeNewest: false));
+        }
+
+        if (compaction.TokensAfter > this.options.MaxContextTokens && conversationCompressor is not null)
+        {
+            compaction = Then(compaction, await conversationCompressor
+                .CompactLastResortAsync(compaction.Messages, chatOptions, cancellationToken: cancellationToken).ConfigureAwait(false));
+        }
+
+        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        {
+            compaction = Then(compaction, compressor.CompactRecent(compaction.Messages, chatOptions));
+        }
+
+        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        {
+            compaction = Then(compaction, compressor.CompactToNotes(compaction.Messages, chatOptions));
+        }
+
+        // The notes are plain text, so the summaries of earlier messages and the notes between them now make longer
+        // blocks than the tool rounds allowed before. One more pass over the conversation compresses those blocks
+        // together. Each new stub keeps the ids of what it holds, so everything can still be read back. The notes
+        // change on every request of the tool loop, so a written summary would be paid for and never reused: this
+        // pass makes stubs only.
+        if (compaction.TokensAfter > this.options.MaxContextTokens && conversationCompressor is not null)
+        {
+            compaction = Then(compaction, await conversationCompressor
+                .CompactLastResortAsync(compaction.Messages, chatOptions, writeSummaries: false, cancellationToken).ConfigureAwait(false));
         }
 
         this.options.Metrics.Compacted(compaction);
         var messages = Recall.Add(this.options, compaction.Messages, chatOptions, compaction.TokensAfter);
+        var tokens = this.options.TokenCounter.CountTokens(messages, chatOptions);
+        if (tokens > this.options.MaxContextTokens)
+        {
+            // Nothing left to compress: the current turn and the newest result are too big on their own.
+            this.options.Metrics.OverLimit("estimate");
+            if (this.options.ThrowWhenOverLimit)
+            {
+                throw new ContextLimitExceededException(tokens, this.options.MaxContextTokens);
+            }
+        }
+
         return (messages, chatOptions);
     }
+
+    private static Compaction Then(Compaction first, Compaction next) =>
+        new(next.Messages, first.TokensBefore, next.TokensAfter,
+            first.NewlyCompressed + next.NewlyCompressed, first.Reused + next.Reused);
 
     // The caller's options are copied, never changed. Tools already there are not added twice.
     private ChatOptions? WithContextTools(ChatOptions? chatOptions)
@@ -119,6 +176,11 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     {
         if (usage?.InputTokenCount is long input)
         {
+            if (input > this.options.MaxContextTokens)
+            {
+                this.options.Metrics.OverLimit("reported");
+            }
+
             this.options.TokenCounter.Observe(history, chatOptions, input);
         }
     }

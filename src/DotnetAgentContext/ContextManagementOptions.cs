@@ -15,25 +15,29 @@ public sealed class ContextManagementOptions
     public int CompressInBlocksOf { get; set; } = 10_000;
 
     /// <summary>
-    /// The most recent tool results, and the calls that asked for them, are never compressed, because the model is
-    /// probably still using them. Default 3.
+    /// The most recent tool results, and the calls that asked for them, are not compressed while there is room,
+    /// because the model is probably still using them. Default 3.
     /// </summary>
     public int KeepRecentToolResults { get; set; } = 3;
 
     /// <summary>
-    /// Smaller tool results, and tool calls with shorter arguments, are left alone: their summary would save little.
-    /// Default 500 tokens.
+    /// Smaller tool results, and tool calls with shorter arguments, are left alone while there is room, as their
+    /// summary would save little. Default 500 tokens.
     /// </summary>
     public int MinToolResultTokens { get; set; } = 500;
 
     /// <summary>
     /// Also compresses old conversation messages, not only tool results: blocks of old user and assistant messages are
     /// replaced with one short message each, and the model can search them or ask for them back. For long chats, where
-    /// the history is mostly conversation. Default false.
+    /// the history is mostly conversation. Without it, conversation messages are never compressed, so a long chat can
+    /// go over <see cref="MaxContextTokens"/>. Default false.
     /// </summary>
     public bool CompressOldMessages { get; set; }
 
-    /// <summary>With <see cref="CompressOldMessages"/>, the most recent messages are never compressed. Default 20.</summary>
+    /// <summary>
+    /// With <see cref="CompressOldMessages"/>, the most recent messages are not compressed while there is room. As a
+    /// last resort they are, up to the user's last message. Default 20.
+    /// </summary>
     public int KeepRecentMessages { get; set; } = 20;
 
     /// <summary>
@@ -59,9 +63,10 @@ public sealed class ContextManagementOptions
     public ChatOptions? MessageSummarizerOptions { get; set; }
 
     /// <summary>
-    /// With <see cref="MessageSummarizer"/>, when even the summaries of old blocks do not fit, this many consecutive
+    /// With <see cref="CompressOldMessages"/>, when even the summaries of old blocks do not fit, this many consecutive
     /// summaries are merged into one, oldest first, and this many merged groups into one more if needed. Restoring a
-    /// group gives back the summaries it was made from, each with its own id, so nothing is lost. Default 8.
+    /// group gives back the summaries it was made from, each with its own id, so nothing is lost. Without a
+    /// <see cref="MessageSummarizer"/> the group is a short note, with one it is a merged summary. Default 8.
     /// </summary>
     public int SummaryGroupSize { get; set; } = 8;
 
@@ -101,6 +106,14 @@ public sealed class ContextManagementOptions
     /// <see cref="FunctionInvokingChatClient.AdditionalTools"/>.
     /// </summary>
     public IReadOnlyList<AITool> Tools => tools ??= ContextTools.Create(this);
+
+    /// <summary>
+    /// What happens when a request is still over <see cref="MaxContextTokens"/> after every compression, by the
+    /// estimate. False, the default: it is sent anyway and counted in the metric <c>context.over_limit</c>, as the
+    /// provider's real window is often larger than the limit. True: <see cref="ContextLimitExceededException"/> is
+    /// thrown and nothing is sent.
+    /// </summary>
+    public bool ThrowWhenOverLimit { get; set; }
 
     private IReadOnlyList<AITool>? tools;
 

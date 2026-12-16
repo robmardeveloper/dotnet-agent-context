@@ -1,4 +1,5 @@
 using System.Diagnostics.Metrics;
+using System.Globalization;
 using Microsoft.Extensions.AI;
 using Xunit;
 
@@ -28,6 +29,105 @@ public class ContextToolsTests
 
         Assert.Contains("No compressed result", answer, StringComparison.Ordinal);
         Assert.Contains(ContextTools.SearchName, answer, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Restore_TextBiggerThanAPart_ComesInPartsThatEachFitAndTogetherGiveItAll()
+    {
+        var options = new ContextManagementOptions { MaxContextTokens = 4_000, CompressInBlocksOf = 1_000 };
+        var original = string.Join("\n", Enumerable.Range(1, 400).Select(i => $"line {i:D3} ".PadRight(60, 'x')));
+        options.Store.Save(new CompressedResult("ctx-00000003", "read_file", original, "[ctx-00000003] summary"));
+
+        var lines = new List<string>();
+        var fromLine = 1;
+        for (var parts = 0; ; parts++)
+        {
+            Assert.True(parts < 100, "The parts never reach the end.");
+            var part = ContextTools.Restore(options, "ctx-00000003", fromLine);
+            Assert.True(options.TokenCounter.CountTokens([new ChatMessage(ChatRole.Tool, part)]) <= options.MaxContextTokens / ContextTools.RestorePageShare);
+            var footer = part[part.LastIndexOf('[')..];
+            lines.AddRange(part[..part.LastIndexOf('[')].TrimEnd('\n').Split('\n'));
+            if (footer.Contains("That is the end.", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            var next = footer[(footer.IndexOf("fromLine ", StringComparison.Ordinal) + "fromLine ".Length)..];
+            fromLine = int.Parse(next[..next.IndexOf(' ', StringComparison.Ordinal)], System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        Assert.Equal(original, string.Join("\n", lines));
+    }
+
+    [Fact]
+    public void Restore_OneLineLongerThanAPart_ComesInPiecesAndNothingIsLeftOut()
+    {
+        var options = new ContextManagementOptions { MaxContextTokens = 4_000, CompressInBlocksOf = 1_000 };
+        var original = "start\n{" + string.Concat(Enumerable.Range(0, 4_000).Select(i => (i % 10).ToString(CultureInfo.InvariantCulture) + "abcd")) + "}\nnext";
+        options.Store.Save(new CompressedResult("ctx-00000004", "read_file", original, "[ctx-00000004] summary"));
+
+        var part = ContextTools.Restore(options, "ctx-00000004");
+
+        Assert.True(options.TokenCounter.CountTokens([new ChatMessage(ChatRole.Tool, part)]) <= options.MaxContextTokens / ContextTools.RestorePageShare);
+        Assert.Contains("fromLine 2 for the next part", part, StringComparison.Ordinal);
+        var piece = ContextTools.Restore(options, "ctx-00000004", 2);
+        Assert.Contains("Line 2 goes on", piece, StringComparison.Ordinal);
+        Assert.Contains("fromLine 2 and fromColumn ", piece, StringComparison.Ordinal);
+        Assert.Equal(original, RestoreParts.All(options, "ctx-00000004"));
+    }
+
+    [Fact]
+    public void Restore_WithACounterThatFindsSomeLinesDenser_KeepsEveryPartWithinItsShare()
+    {
+        // A counter that charges a digit as a whole token, as real tokenizers come close to doing for random numbers.
+        // The part size starts from the average over the whole text, so the dense half would overflow without a check.
+        var options = new ContextManagementOptions { MaxContextTokens = 8_000, CompressInBlocksOf = 1_000, TokenCounter = new DigitCounter() };
+        var original = string.Join("\n", Enumerable.Range(0, 400).Select(i => i < 200 ? new string('w', 80) : new string('7', 80)));
+        options.Store.Save(new CompressedResult("ctx-00000006", "read_file", original, "[ctx-00000006] summary"));
+
+        var budget = options.MaxContextTokens / ContextTools.RestorePageShare;
+        var fromLine = 1;
+        while (true)
+        {
+            var part = ContextTools.Restore(options, "ctx-00000006", fromLine);
+            Assert.True(options.TokenCounter.CountTokens([new ChatMessage(ChatRole.Tool, part)]) <= budget, $"The part from line {fromLine} is over its share.");
+            if (part.Contains("That is the end.", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            var at = part.LastIndexOf("fromLine ", StringComparison.Ordinal) + "fromLine ".Length;
+            fromLine = int.Parse(part[at..part.IndexOf(' ', at)], CultureInfo.InvariantCulture);
+        }
+
+        Assert.Equal(original, RestoreParts.All(options, "ctx-00000006"));
+    }
+
+    private sealed class DigitCounter : ITokenCounter
+    {
+        public int CountTokens(IEnumerable<ChatMessage> messages, ChatOptions? options = null) =>
+            messages.Sum(message => 3 + message.Text.Sum(c => char.IsDigit(c) ? 1 : 0) + (message.Text.Count(c => !char.IsDigit(c)) / 4));
+
+        public void Observe(IEnumerable<ChatMessage> messages, ChatOptions? options, long actualInputTokens)
+        {
+        }
+    }
+
+    [Fact]
+    public void Search_EmptyQueryWithManyItems_ListsTheMostRecentAndSaysSo()
+    {
+        var options = new ContextManagementOptions();
+        for (var i = 1; i <= 70; i++)
+        {
+            options.Store.Save(new CompressedResult($"ctx-{i:D8}", "run_tests", "log", $"[ctx-{i:D8}] summary {i}"));
+        }
+
+        var listing = ContextTools.Search(options, "");
+
+        Assert.Equal(ContextTools.MaxListed, listing.Split('\n').Count(l => l.StartsWith("[ctx-", StringComparison.Ordinal)));
+        Assert.DoesNotContain("summary 20\n", listing, StringComparison.Ordinal);
+        Assert.Contains("summary 70", listing, StringComparison.Ordinal);
+        Assert.Contains("[The 50 most recent of 70.", listing, StringComparison.Ordinal);
     }
 
     [Fact]
