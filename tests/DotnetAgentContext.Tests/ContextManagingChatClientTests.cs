@@ -232,8 +232,13 @@ public class ContextManagingChatClientTests
         // KeepRecentMessages covers the whole conversation, so only the last resort can make it fit.
         var options = new ContextManagementOptions
         {
-            MaxContextTokens = 6_000, CompressInBlocksOf = 2_000, CompressOldMessages = true, KeepRecentMessages = 100,
-            MessageBlockCharacters = 4_000, InjectTools = false, ThrowWhenOverLimit = true,
+            MaxContextTokens = 6_000,
+            CompressInBlocksOf = 2_000,
+            CompressOldMessages = true,
+            KeepRecentMessages = 100,
+            MessageBlockCharacters = 4_000,
+            InjectTools = false,
+            ThrowWhenOverLimit = true,
         };
         var history = Enumerable.Range(0, 40)
             .Select(i => new ChatMessage(i % 2 == 0 ? ChatRole.User : ChatRole.Assistant, $"message {i} " + new string('x', 1_000)))

@@ -100,23 +100,23 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         // other than the newest, then the recent messages up to the user's last one, then the newest result (unless
         // it is a part read back with context_restore, already as small as the tool makes it), then every result but
         // the newest down to one line, and at the very end the oldest rounds of tool work down to one note.
-        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        if (compaction.TokensAfter > options.MaxContextTokens)
         {
             compaction = Then(compaction, compressor.CompactRecent(compaction.Messages, chatOptions, includeNewest: false));
         }
 
-        if (compaction.TokensAfter > this.options.MaxContextTokens && conversationCompressor is not null)
+        if (compaction.TokensAfter > options.MaxContextTokens && conversationCompressor is not null)
         {
             compaction = Then(compaction, await conversationCompressor
                 .CompactLastResortAsync(compaction.Messages, chatOptions, cancellationToken: cancellationToken).ConfigureAwait(false));
         }
 
-        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        if (compaction.TokensAfter > options.MaxContextTokens)
         {
             compaction = Then(compaction, compressor.CompactRecent(compaction.Messages, chatOptions));
         }
 
-        if (compaction.TokensAfter > this.options.MaxContextTokens)
+        if (compaction.TokensAfter > options.MaxContextTokens)
         {
             compaction = Then(compaction, compressor.CompactToNotes(compaction.Messages, chatOptions));
         }
@@ -126,22 +126,22 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
         // together. Each new stub keeps the ids of what it holds, so everything can still be read back. The notes
         // change on every request of the tool loop, so a written summary would be paid for and never reused: this
         // pass makes stubs only.
-        if (compaction.TokensAfter > this.options.MaxContextTokens && conversationCompressor is not null)
+        if (compaction.TokensAfter > options.MaxContextTokens && conversationCompressor is not null)
         {
             compaction = Then(compaction, await conversationCompressor
                 .CompactLastResortAsync(compaction.Messages, chatOptions, writeSummaries: false, cancellationToken).ConfigureAwait(false));
         }
 
-        this.options.Metrics.Compacted(compaction);
-        var messages = Recall.Add(this.options, compaction.Messages, chatOptions, compaction.TokensAfter);
-        var tokens = this.options.TokenCounter.CountTokens(messages, chatOptions);
-        if (tokens > this.options.MaxContextTokens)
+        options.Metrics.Compacted(compaction);
+        var messages = Recall.Add(options, compaction.Messages, chatOptions, compaction.TokensAfter);
+        var tokens = options.TokenCounter.CountTokens(messages, chatOptions);
+        if (tokens > options.MaxContextTokens)
         {
             // Nothing left to compress: the current turn and the newest result are too big on their own.
-            this.options.Metrics.OverLimit("estimate");
-            if (this.options.ThrowWhenOverLimit)
+            options.Metrics.OverLimit("estimate");
+            if (options.ThrowWhenOverLimit)
             {
-                throw new ContextLimitExceededException(tokens, this.options.MaxContextTokens);
+                throw new ContextLimitExceededException(tokens, options.MaxContextTokens);
             }
         }
 
@@ -155,13 +155,13 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     // The caller's options are copied, never changed. Tools already there are not added twice.
     private ChatOptions? WithContextTools(ChatOptions? chatOptions)
     {
-        if (!this.options.InjectTools)
+        if (!options.InjectTools)
         {
             return chatOptions;
         }
 
         var existing = chatOptions?.Tools ?? [];
-        var missing = this.options.Tools.Where(tool => !existing.Any(e => e.Name == tool.Name)).ToList();
+        var missing = options.Tools.Where(tool => !existing.Any(e => e.Name == tool.Name)).ToList();
         if (missing.Count == 0)
         {
             return chatOptions;
@@ -176,12 +176,12 @@ public sealed class ContextManagingChatClient : DelegatingChatClient
     {
         if (usage?.InputTokenCount is long input)
         {
-            if (input > this.options.MaxContextTokens)
+            if (input > options.MaxContextTokens)
             {
-                this.options.Metrics.OverLimit("reported");
+                options.Metrics.OverLimit("reported");
             }
 
-            this.options.TokenCounter.Observe(history, chatOptions, input);
+            options.TokenCounter.Observe(history, chatOptions, input);
         }
     }
 

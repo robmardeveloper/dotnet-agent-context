@@ -72,7 +72,7 @@ public class EstimatingTokenCounterTests
     }
 
     [Fact]
-    public void Observe_LaterResponses_AreAveragedIn()
+    public void Observe_LowerResponse_PullsTheCorrectionDownSlowly()
     {
         var counter = new EstimatingTokenCounter(1);
         var raw = counter.CountTokens(Conversation);
@@ -80,7 +80,19 @@ public class EstimatingTokenCounterTests
         counter.Observe(Conversation, null, raw * 2);
         counter.Observe(Conversation, null, raw);
 
-        Assert.Equal(1.5, counter.Correction, 2);
+        Assert.Equal(1.8, counter.Correction, 2);
+    }
+
+    [Fact]
+    public void Observe_HigherResponse_RaisesTheCorrectionAtOnce()
+    {
+        var counter = new EstimatingTokenCounter(1);
+        var raw = counter.CountTokens(Conversation);
+
+        counter.Observe(Conversation, null, raw);
+        counter.Observe(Conversation, null, raw * 2);
+
+        Assert.Equal(2, counter.Correction, 2);
     }
 
     [Fact]

@@ -1,13 +1,23 @@
 # dotnet-agent-context
 
-Context management for AI agents in .NET, on top of Microsoft.Extensions.AI.
+Memory for long conversations in .NET, on top of Microsoft.Extensions.AI.
 
-An agent that reads files and runs tests fills its context with long tool results. This library replaces old tool
-results with a short summary and keeps the full text aside. If the model needs the detail again, it asks for it
-with a tool. Nothing is lost for good.
+A chat or an agent that runs for hours piles up more history than the model can take, or more than is worth paying
+for on every turn. This library keeps the request under a limit you set. Old messages are replaced by summaries that a
+model writes once and reuses. The originals stay in a store, and before each answer the library searches them for the
+words of the question and puts the best lines in front of the model. Nothing is lost for good: the model can read
+anything back with a tool.
 
-It is one line in an `IChatClient` pipeline. It was measured against the simple alternatives on real coding tasks,
-and on long conversations from MemoryAgentBench and LongMemEval. The results, good and bad, are below.
+It is one line in an `IChatClient` pipeline. On MemoryAgentBench, five conversations of about 530,000 tokens each with
+300 questions, it got more answers right than sending the whole history, on two model families, at a third of the cost
+or less:
+
+| Model | Whole history | This library (summaries and recall) | Paired comparison | Cost against the whole history |
+|---|---|---|---|---|
+| Claude Haiku 5.5 | 136 of 300 | **176 of 300** | 70 against 30, p = 0.0001 | $0.88 against $9.84 |
+| OpenAI gpt-6-luna | 152 of 300 | **182 of 300** | 64 against 34, p = 0.003 | $0.82 against $2.60 |
+
+How that was measured, and where it does not help, is below.
 
 ## Where the idea comes from
 
@@ -19,23 +29,21 @@ What this project adds:
 
 - **It runs inside a .NET application,** as a `DelegatingChatClient`. billion-context is a proxy in front of
   terminal agents.
-- **It is measured on coding tasks** as well as on long conversations. billion-context was measured on long
-  conversation benchmarks, not on an agent that writes code. The long conversation runs here use their own judge
-  model, so they compare the variants with each other, not with billion-context's numbers.
-- **Recall.** Before each answer, the library can search what was compressed for the words of the question and put
-  the best lines in front of the model, so it does not have to decide to search.
-
-Context compression is not new. What is new here is having it as a .NET library that knows about tokens, tools and
-caching, and measuring it on coding tasks and long conversations.
+- **Recall.** Before each answer, the library searches what was compressed for the words of the question and puts
+  the best lines in front of the model, so it does not have to decide to search. This is where most of the gain comes
+  from.
+- **Its own measurement,** with a plan and predictions written before each run, on two model families. The runs use
+  their own judge model, so they compare the variants with each other, not with billion-context's numbers.
 
 ## How to use it
 
 ```csharp
 var context = new ContextManagementOptions
 {
-    MaxContextTokens = 60_000,      // above this, old tool results are compressed
-    CompressInBlocksOf = 10_000,    // how far below the limit each compression goes
-    KeepRecentToolResults = 3,      // the newest results are never touched
+    MaxContextTokens = 48_000,       // above this, old messages are compressed
+    CompressOldMessages = true,      // old user and assistant messages, in blocks of about 16,000 characters
+    MessageSummarizer = model,       // a small, cheap model is enough. Without it, a block becomes a short stub
+    RecallLines = 20,                // before each answer, add the 20 stored lines that best match the question
 };
 
 IChatClient client = new ChatClientBuilder(model)
@@ -45,28 +53,20 @@ IChatClient client = new ChatClientBuilder(model)
 ```
 
 **The order matters.** In a `ChatClientBuilder` the first thing added is the outermost. Context management goes
-after `UseFunctionInvocation`, so it sees every round trip of the tool loop, which is where the results pile up.
-The other way round it would only see the first call of each turn, so building it that way throws an
-`ArgumentException` that says how to fix the order.
+after `UseFunctionInvocation`, so it sees every round trip of the tool loop. The other way round it would only see the
+first call of each turn, so building it that way throws an `ArgumentException` that says how to fix the order.
 
 `context.Tools` are the two tools the model uses to get things back. The context layer adds them to every
 request, and the tool loop has to know them to run them.
 
-For long chats, compress old messages too, have a model summarize them and turn recall on:
+The last `KeepRecentMessages` (20 by default) are not compressed while there is room. Tell the model in its
+instructions that older messages are summaries and that it should search before saying it does not know.
 
-```csharp
-var context = new ContextManagementOptions
-{
-    MaxContextTokens = 48_000,
-    CompressOldMessages = true,      // old user and assistant messages, in blocks of about 16,000 characters
-    MessageSummarizer = model,       // a small, cheap model is enough. Without it, a block becomes a short stub
-    RecallLines = 20,                // before each answer, add the 20 stored lines that best match the question
-};
-```
+**Use summaries and recall together.** Summaries alone depend on how well the model writes them, and that changes from
+one run to the next (see the results). Recall brings back the original lines, which makes the result steady.
 
-The last `KeepRecentMessages` (20 by default) are never compressed. Tell the model in its instructions that older
-messages are summaries and that it should search before saying it does not know. The long conversation results below
-show what each of these settings is worth.
+Agents that call tools get one more thing for free: old tool results are replaced with a short mechanical summary, and
+the model reads them back when it needs them. That part is cheap, but on coding tasks it gains little (see below).
 
 ## How it works
 
@@ -150,82 +150,13 @@ random, and a third of the conversations with `CompressOldMessages` have a model
 messages, images, rounds of up to 30 tool calls at once, results from empty to bigger than the limit, single lines
 longer than a whole part, and the model reading back with `context_restore`. On every request the test checks
 that the user's last message arrives whole and that every id the model sees is in the store. At the end it reads
-back everything stored, part after part, and compares it with the original. With `CompressOldMessages` on, 16 of
-3,801 requests went over the limit. In each of those, the instructions, the tools and the current turn took more than nine tenths of the
-limit by themselves, and the test fails if that is not the case.
+back everything stored, part after part, and compares it with the original. With `CompressOldMessages` on, 17 of
+3,788 requests went over the limit. In each of those, the instructions, the tools and the current turn took more than
+nine tenths of the limit by themselves, and the test fails if that is not the case.
 
 The count is the library's estimate, not the provider's tokenizer. See the limits below.
 
 ## The measurement
-
-### Setup
-
-- **Agent:** a small coding agent in .NET ([samples/AgentConsole](samples/AgentConsole)) with six tools: list,
-  read, search, replace, write files and run the tests.
-- **Code base:** CourtBookings, a small ASP.NET Core application with unit, integration and architecture tests.
-- **Model:** Claude Haiku 5.5, with extended thinking off (see the limits for why).
-- **Limit:** 20,000 tokens, low on purpose, so the context handling has to act on short tasks.
-- **Variants:**
-  - `none`: no management, the whole history goes every time.
-  - `truncate`: keep the task and the newest messages that fit in the limit, drop the rest for good.
-  - `context`: this library.
-- **Pass or fail:** decided by a script, not by the model. After the agent stops, hidden tests are copied in and
-  the whole test suite must pass.
-- **Repetitions:** 3 per task and variant.
-
-Why truncation and not Microsoft's `MessageCountingChatReducer`: that reducer drops every tool call and tool result,
-so inside an agent the model would never see what its tools returned. Truncation by tokens is the fair simple
-alternative, with the same limit and the same token estimate as the library.
-
-### Seven tasks
-
-| Task | What the agent has to do |
-|---|---|
-| 01 | Fix a failing unit test (overlapping bookings). |
-| 02 | Fix a bug a user reports (cancellation penalty). |
-| 03 | Fix a failing integration test (status code). |
-| 04 | Add a rule (opening hours) with a new error, texts in two languages and tests. |
-| 05 | Add a rule (at most 3 upcoming bookings) without breaking any repository. |
-| 06 | Five bugs in five files at once. The first test run returns a log of about 80,000 characters. |
-| 07 | Write a price calculator from a 341-line price list, with its rules spread across the file. |
-
-Tasks 01 to 05 are short. Tasks 06 and 07 have long tool results on purpose, and the agent needs something from an
-early result later on.
-
-### Results
-
-Short tasks (01 to 05), 15 runs per variant:
-
-| Variant | Passed | Largest request | Mean cost per run |
-|---|---|---|---|
-| none | 15 of 15 | 107k tokens | $0.0061 |
-| truncate | 15 of 15 | 20k tokens | $0.0052 |
-| context | 15 of 15 | 25k tokens | $0.0073 |
-
-Long tool results (06 and 07), 6 runs per variant:
-
-| Variant | Passed | Model calls per run | Files read again | Test runs with nothing changed | Mean cost per run |
-|---|---|---|---|---|---|
-| none | 6 of 6 | 7 to 10 | 0 | 0 | $0.0133 |
-| truncate | 4 of 6 | 15 to 41 | 12 to 53 | 0 to 12 | $0.0512 |
-| context | 6 of 6 | 11 to 25 | 1 to 8 | 0 | $0.0362 |
-
-What this says:
-
-- **On short tasks the library adds nothing.** Truncation passes as often and costs less. The agent never needs
-  anything old, so dropping it is fine, and every compression rewrites the cached prefix.
-- **When the agent needs an old result, truncation loses its way.** It forgets what it already read and fetches it
-  again. In one run it ran the tests 15 times, 12 of them with nothing changed. In task 07 it failed 2 of 3 runs:
-  once it kept reading the price list until it ran out of steps, and once its own tests forgot the rounding rule
-  from the end of the file.
-- **The library passed every run.** It asked for 1 to 5 restores or searches per run instead of repeating work,
-  and on these two tasks it cost less than truncation.
-- **No management at all is the cheapest,** as long as the whole history fits in the model's window. Requests
-  reached 107k tokens. With a smaller window, that stops working.
-
-The sample is small: 3 runs per task and variant. The tables give totals and ranges, and they are a signal, not a
-proof. The predictions were written before the runs, in [docs/measurement-plan.md](docs/measurement-plan.md),
-with what turned out right and wrong. The runs in these tables cost $0.88 in total.
 
 ### Long conversations (MemoryAgentBench)
 
@@ -233,92 +164,104 @@ with what turned out right and wrong. The runs in these tables cost $0.88 in tot
 long conversations of about 110 sessions and 530,000 tokens each, and asks 60 questions about each one, 300 in all.
 That is how the library is meant to be used: a long chat where summaries written once serve every later question.
 
-- **Model:** Claude Haiku 5.5, which also writes the summaries, and then OpenAI's gpt-6-luna (below). A Claude Haiku
-  5.5 judge grades each answer.
+- **Models:** Claude Haiku 5.5 and OpenAI's gpt-6-luna. Each one answers and writes its own summaries. A Claude Haiku
+  5.5 judge grades every answer.
 - **Limit:** 48,000 tokens, blocks of 16,000 characters, the last 10 messages kept as they are.
 - **Variants:**
-  - `none`: the whole history, which fits in the model's 1 million token window.
+  - `none`: the whole history, which fits in both models' window of about 1 million tokens.
   - `reducer`: Microsoft's `SummarizingChatReducer`, which keeps the newest messages and folds the rest into one
-    summary, set to send about as much as `summary`.
+    summary, set to send about as much as the library.
   - `summary`: this library with `CompressOldMessages` and a `MessageSummarizer`.
-  - `summary + recall`: the same, with `RecallLines = 20`.
+  - `summary + recall`: the same, with `RecallLines = 20`. This is the setting the README recommends.
 
 The targets, the predictions and every run are in [docs/summaries-plan.md](docs/summaries-plan.md), written before
-each run.
+each run. Costs include the summaries and the judge.
 
-| Variant | Right, of 300 | Median request | Largest request | Cost, summaries and judge included |
-|---|---|---|---|---|
-| none | 136 | 531k tokens | 575k tokens | $9.84 |
-| reducer | 40 | 34k tokens | 40k tokens | $0.79 |
-| summary | 137 | 34k tokens | 48k tokens | $1.54 |
-| summary + recall | **164** | 27k tokens | 48k tokens | $1.56 |
+| Variant | Claude Haiku 5.5, right of 300 | Cost | gpt-6-luna, right of 300 | Cost | Median request |
+|---|---|---|---|---|---|
+| none | 136 | $9.84 | 152 | $2.60 | 331k to 531k tokens |
+| reducer | 40 | $0.47 | not run | | 34k tokens |
+| summary | 114 and 137 (two runs) | $0.84 | 178 and 167 (two runs) | $0.86 | 21k to 34k tokens |
+| summary + recall | **176** and 164 (two runs) | $0.88 | **182** and 182 (two runs) | $0.82 | 21k to 27k tokens |
 
-Paired on the same questions (exact McNemar test, ratio of right answers with a 95% bootstrap interval):
+Paired on the same questions (exact McNemar test, ratio of right answers with a 95% bootstrap interval), with the last
+run of each:
 
-- **Recall against summary:** 63 questions only recall got right, 36 only summary. p = 0.009, ratio 1.20 (1.05 to
-  1.36).
-- **Recall against the whole history:** 63 against 35. p = 0.006, ratio 1.21 (1.06 to 1.38), at a sixth of the cost.
-- **Summary against the reducer:** 103 against 6. p < 0.001, ratio 3.42.
-
-**On questions nobody looked at.** Recall was designed by looking at those 300 questions. To check that its gain is
-not tuned to them, it was measured again on the 200 LongMemEval questions that MemoryAgentBench does not use, built
-into 4 conversations the same way ([bench/memory/lme-heldout.py](bench/memory/lme-heldout.py)). Summary got 98 right
-and recall 128: 52 against 22, p = 0.0006, ratio 1.31 (1.13 to 1.53). That run cost $1.07. The 500 questions
-together: 292 against 235, p = 0.00002, ratio 1.24 (1.13 to 1.37).
-
-**On another model family.** To check that the gain is not a Claude Haiku habit, the same 300 questions were run with
-OpenAI's gpt-6-luna answering and writing the summaries, with the same settings and the same Claude Haiku judge. That
-run cost $4.07.
-
-| Variant | Right, of 300 | Median request | Largest request | Cost, summaries and judge included |
-|---|---|---|---|---|
-| none | 152 | 331k tokens | 360k tokens | $2.60 |
-| summary | 167 | 21k tokens | 54k tokens | $0.85 |
-| summary + recall | **182** | 21k tokens | 47k tokens | $0.86 |
-
-- **Recall against the whole history:** 58 against 28. p = 0.002, ratio 1.20 (1.08 to 1.34), at a third of the cost.
-  The same gain as with Claude Haiku.
-- **Summary against the whole history:** 50 against 35. p = 0.13, ratio 1.10 (0.98 to 1.23). At least as good.
-- **Recall against summary:** 43 against 28. p = 0.096, ratio 1.09 (0.99 to 1.20). Better, but not by enough to rule
-  out chance. gpt-6-luna already does well with the summaries alone (167, against 137 for Claude Haiku), so recall
-  has less to win back.
+- **Summary and recall against the whole history:** on Claude Haiku 70 questions only the library got right and 30
+  only the whole history, p = 0.0001, ratio 1.29 (1.14 to 1.47). On gpt-6-luna 64 against 34, p = 0.003, ratio 1.20
+  (1.07 to 1.35).
+- **Summary and recall against Microsoft's reducer** (Claude Haiku): 149 against 13, ratio 4.4.
+- **On questions nobody looked at.** Recall was designed by looking at the 300 questions. To check that its gain is not
+  tuned to them, it was run on the 200 LongMemEval questions that MemoryAgentBench does not use, built into 4
+  conversations the same way ([bench/memory/lme-heldout.py](bench/memory/lme-heldout.py)), with Claude Haiku. Summary
+  got 98 right and summary with recall 128: 52 against 22, p = 0.0006.
 
 What this says:
 
-- **On both model families, summaries with recall get more right than the whole history,** by a fifth, at a third of
-  the cost or less.
-- **Summaries keep what the whole history gets right, at a sixth of the cost.** With 530,000 tokens in front of it,
-  the model often does not find the fact and says it does not know. The summaries put the facts in a tenth of the
-  space.
-- **With Claude Haiku, recall adds about a fifth more right answers** on top of that, and the gain held on the new
-  questions. With gpt-6-luna it adds less, and the difference could be chance.
-- **The gain is in single facts said once.** Over the 500 questions: questions about something the user said went
-  from 38 to 60 of 70, about something the assistant said from 22 to 51 of 56. Questions that need several sessions
-  put together (51 to 56 of 133), a date worked out (61 to 59 of 133) or an updated fact (53 to 53 of 78) gain
-  little. Recall finds lines, it does not reason across them.
+- **Summaries with recall get more right than the whole history, on both model families,** by a fifth or more, at a
+  third of the cost or less. With 530,000 tokens in front of it, the model often does not find the fact and says it
+  does not know. The library puts the facts in a tenth of the space.
+- **It is steady.** Two runs of each model gave 164 and 176 on Claude Haiku, 182 and 182 on gpt-6-luna.
+- **Summaries alone are not steady.** The model writes each conversation's summaries once, and not the same way twice.
+  A weak summary pulls down every question about that conversation. On Claude Haiku two runs gave 137 and 114, one
+  about as good as the whole history and one worse. A rehearsal with no API call checked that the library sent the
+  same requests in both runs: only the summaries differed. Recall uses the same summaries and does not suffer, because
+  it brings back the original lines.
+- **The gain is in single facts said once.** Over the 500 Claude Haiku questions, questions about something the user
+  said went from 38 to 60 of 70 with recall, about something the assistant said from 22 to 51 of 56. Questions that
+  need several sessions put together, a date worked out or an updated fact gain little. Recall finds lines, it does not
+  reason across them.
 - **Microsoft's reducer loses almost everything old.** It keeps no originals, and its summary, folded about 40 times,
   keeps few facts from the early sessions.
 
 What it does not show:
 
-- One benchmark of personal chat histories, 300 questions (500 with Claude Haiku), and two small models. Other uses,
-  such as long coding sessions, were not measured this way.
+- One benchmark of personal chat histories and two small models. Other uses were not measured this way.
 - A Claude Haiku judge grades every answer. The scores cannot be compared with published MemoryAgentBench results,
   which use a GPT-4o judge.
-- One `summary` request reached 54,000 tokens, above the 48,000 limit. The model had asked for many searches at once,
-  and the library kept all those recent results whole. Now recent results are compressed too when the history does
-  not fit, except the newest (see Limits). The numbers above were measured before that change.
+- The 300 questions come from 5 conversations, and the summaries of one conversation affect all its questions, so the
+  p values overstate the certainty somewhat. The two runs of each variant show how much a result moves.
 - The questions of this benchmark name the fact they ask for, which suits a word search. A question that shares no
   words with its answer gets nothing from recall.
 - The reducer ran with its default prompt. A tuned prompt would likely do better.
 
+### Coding tasks
+
+The same library also compresses old tool results inside an agent. That was measured on a small coding agent in .NET
+([samples/AgentConsole](samples/AgentConsole)) with six tools, working on CourtBookings, a small ASP.NET Core
+application. Claude Haiku 5.5, extended thinking off, a limit of 20,000 tokens, low on purpose. Pass or fail is decided
+by hidden tests, not by the model.
+
+Two tasks have long tool results on purpose, and the agent needs something from an early result later on: five bugs at
+once with a test log of about 80,000 characters (06), and a price calculator from a 341-line price list with its rules
+spread across the file (07). 3 runs per task and variant:
+
+| Variant | Passed | Model calls per run | Files read again | Largest request | Mean cost per run |
+|---|---|---|---|---|---|
+| none, the whole history | 6 of 6 | 7 to 10 | 0 | 83k tokens | $0.013 |
+| truncate, keep the newest that fit | 4 of 6 | 15 to 41 | 12 to 53 | 41k tokens | $0.051 |
+| this library | 5 of 6 | 17 to 35 | 1 to 7 | 21k tokens | $0.043 |
+
+What this says:
+
+- **The library helps against truncation, which loses its way:** it forgets what it read and reads it again, once 53
+  times. The library mostly read things back with a restore instead.
+- **It does not beat sending everything** when the whole history fits in the model's window: that is cheaper and
+  passed every run.
+- **Its failure** was a rule in the middle of the price list that the agent left out, though it had read the whole
+  file and could read it back. With 3 runs this cannot be told apart from a slip of the model.
+- **On five short tasks** (01 to 05) every variant passed every run, and truncation was the cheapest. The library adds
+  nothing there.
+
+The predictions were written before the runs, in [docs/measurement-plan.md](docs/measurement-plan.md).
+
 ### Run it yourself
 
 ```powershell
-# Check the tasks are fair, with no model: each one fails as given and passes with its reference solution.
+# Check the coding tasks are fair, with no model: each one fails as given and passes with its reference solution.
 ./bench/verify-tasks.ps1
 
-# Run the measurement. This calls the Anthropic API and costs money. Take the prices from the pricing page.
+# Run the coding measurement. This calls the Anthropic API and costs money. Take the prices from the pricing page.
 ./bench/run.ps1 -Repetitions 3 -MaxContextTokens 20000 -Thinking off `
     -InputPerMTok 0.10 -CacheReadPerMTok 0.01 -CacheWritePerMTok 0.125 -OutputPerMTok 0.50 -BudgetUsd 1
 ```
@@ -348,33 +291,29 @@ with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which co
 
 ## Limits
 
-- **A single huge result goes over in a task with a small limit.** In task 06 one test log was about 34,000 tokens,
-  more than the whole 20,000 token limit, and the requests went over with the library (up to 53k) and with
-  truncation (up to 41k). The measurement ran before the last resort above. With it, that log reaches the model as a
-  summary that it reads back in parts, which the unit tests check but the paid measurement has not been run again for.
+- **The search finds words, not meanings.** It ranks lines with BM25 and light stemming. A question worded
+  differently from its answer is not found. Most memory systems add embeddings.
+- **Summaries alone vary from run to run,** as the results show. Use them with recall.
+- **The token count is an estimate.** It comes from characters and corrects itself with the usage the model reports,
+  rising at once when a response shows more tokens than estimated and falling slowly. It only learns from responses,
+  so a request that adds text denser in tokens than the history, such as code after prose, can go over by a few
+  percent. In the coding runs, with an earlier version that followed the average, requests went up to 6.2% over the
+  20,000 limit. In the long conversations, by 0.1% at most. If going over is not acceptable, set `MaxContextTokens` a
+  little below the real limit, or plug in an exact `ITokenCounter`.
 - **Restores can go round in circles.** A part read back is kept only while it is the newest result. If the model
   asks for several large results at once, or reads a part and then calls another tool near the limit, what it read
   can be compressed again, and it may ask for it again. Each restore costs a call, and nothing stops a model that
   keeps asking.
 - **Hidden reasoning is not managed.** With extended thinking on, the model's reasoning blocks travel with the
-  history inside the tool loop, about 1,100 tokens each, and the library cannot see or compress them. The
-  measurement turns thinking off for that reason.
+  history inside the tool loop, and the library cannot see or compress them. The measurement turns thinking off for
+  that reason.
 - **Conversation messages are compressed only with `CompressOldMessages`.** It is off by default.
-- **The search finds words, not meanings.** It ranks lines with BM25 and light stemming. A question worded
-  differently from its answer is not found. Most memory systems add embeddings.
-- **The token count is an estimate.** It comes from characters and corrects itself with the usage the model reports,
-  and only learns the real figure after each response. In the long conversation runs, 4 requests of 500 went over the 48,000 limit,
-  the largest by 2.4%. If going over by a few percent is not acceptable, set `MaxContextTokens` a little below the
-  real limit, or plug in an exact `ITokenCounter`.
 - **A restore can cost the cache.** `context_restore` brings back up to a quarter of the limit. If that takes the
   history over the limit again, one more block is compressed and that call does not read the cache.
-- **Small results are not compressed** while there is room. Below `MinToolResultTokens` (500 by default) a summary
-  would save little. Only the last resort makes them smaller.
 - **Tool result summaries are mechanical.** They say what the result was and how long, not what it means. Only old
   messages get summaries written by a model.
 - **Merged summaries lose detail.** When old summaries are merged to fit the limit, single facts are the first to go.
   Recall is what brings them back.
-- **On short tasks, truncation is enough** and cheaper, as the results show.
 
 ## Build and test
 

@@ -42,124 +42,124 @@ var maxContext = int.Parse(arguments.Optional("max-context") ?? "20000", Culture
 switch (args[0])
 {
     case "select":
-    {
-        // With --within, the questions are picked among those ids only, for example a pilot out of an earlier run.
-        var within = arguments.Optional("within") is { } withinFile ? ReadIdsFrom(withinFile) : null;
-        var all = new List<(string, string)>();
-        await foreach (var question in LongMemEval.ReadAsync(data, within))
         {
-            // Abstention questions are a group of their own, so the sample keeps their share too.
-            all.Add((question.Id, question.IsAbstention ? question.Type + " (abstention)" : question.Type));
-        }
+            // With --within, the questions are picked among those ids only, for example a pilot out of an earlier run.
+            var within = arguments.Optional("within") is { } withinFile ? ReadIdsFrom(withinFile) : null;
+            var all = new List<(string, string)>();
+            await foreach (var question in LongMemEval.ReadAsync(data, within))
+            {
+                // Abstention questions are a group of their own, so the sample keeps their share too.
+                all.Add((question.Id, question.IsAbstention ? question.Type + " (abstention)" : question.Type));
+            }
 
-        var ids = LongMemEval.Select(all, int.Parse(arguments.Required("count"), CultureInfo.InvariantCulture), arguments.Required("seed"));
-        File.WriteAllLines(arguments.Required("out"), ids);
-        Console.WriteLine($"{ids.Count} of {all.Count} questions selected.");
-        foreach (var type in all.GroupBy(q => q.Item2).OrderBy(g => g.Key, StringComparer.Ordinal))
-        {
-            Console.WriteLine($"  {type.Key}: {type.Count()} in the dataset, {type.Count(q => ids.Contains(q.Item1))} selected");
-        }
+            var ids = LongMemEval.Select(all, int.Parse(arguments.Required("count"), CultureInfo.InvariantCulture), arguments.Required("seed"));
+            File.WriteAllLines(arguments.Required("out"), ids);
+            Console.WriteLine($"{ids.Count} of {all.Count} questions selected.");
+            foreach (var type in all.GroupBy(q => q.Item2).OrderBy(g => g.Key, StringComparer.Ordinal))
+            {
+                Console.WriteLine($"  {type.Key}: {type.Count()} in the dataset, {type.Count(q => ids.Contains(q.Item1))} selected");
+            }
 
-        return 0;
-    }
+            return 0;
+        }
 
     case "estimate":
-    {
-        // What each variant sends on its first call, with the library's own token estimate. No API call.
-        var counter = new EstimatingTokenCounter();
-        long full = 0, truncated = 0, compressed = 0, summarized = 0;
-        var count = 0;
-        await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
         {
-            var messages = question.ToMessages();
-            var tokens = counter.CountTokens(messages);
-            var context = Bench.ContextOptions(maxContext);
-            using var probe = new ContextManagingChatClient(new SizeProbe(context.TokenCounter), context);
-            await probe.GetResponseAsync(messages);
-            compressed += SizeProbe.LastTokens;
-            var summary = Bench.ContextOptions(maxContext, summarizer: new EighthSummarizer());
-            using var summaryProbe = new ContextManagingChatClient(new SizeProbe(summary.TokenCounter), summary);
-            await summaryProbe.GetResponseAsync(messages);
-            summarized += SizeProbe.LastTokens;
-            full += tokens;
-            truncated += Math.Min(tokens, maxContext);
-            count++;
-        }
+            // What each variant sends on its first call, with the library's own token estimate. No API call.
+            var counter = new EstimatingTokenCounter();
+            long full = 0, truncated = 0, compressed = 0, summarized = 0;
+            var count = 0;
+            await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
+            {
+                var messages = question.ToMessages();
+                var tokens = counter.CountTokens(messages);
+                var context = Bench.ContextOptions(maxContext);
+                using var probe = new ContextManagingChatClient(new SizeProbe(context.TokenCounter), context);
+                await probe.GetResponseAsync(messages);
+                compressed += SizeProbe.LastTokens;
+                var summary = Bench.ContextOptions(maxContext, summarizer: new EighthSummarizer());
+                using var summaryProbe = new ContextManagingChatClient(new SizeProbe(summary.TokenCounter), summary);
+                await summaryProbe.GetResponseAsync(messages);
+                summarized += SizeProbe.LastTokens;
+                full += tokens;
+                truncated += Math.Min(tokens, maxContext);
+                count++;
+            }
 
-        Console.WriteLine($"{count} questions. Estimated input tokens of the first call, in total:");
-        Console.WriteLine($"  none:     {full:N0} (average {full / Math.Max(count, 1):N0})");
-        Console.WriteLine($"  truncate: {truncated:N0}");
-        Console.WriteLine($"  context:  {compressed:N0}, plus the calls that search and restore");
-        Console.WriteLine($"  summary:  {summarized:N0} (average {summarized / Math.Max(count, 1):N0}), with summaries an eighth of each block");
-        return 0;
-    }
+            Console.WriteLine($"{count} questions. Estimated input tokens of the first call, in total:");
+            Console.WriteLine($"  none:     {full:N0} (average {full / Math.Max(count, 1):N0})");
+            Console.WriteLine($"  truncate: {truncated:N0}");
+            Console.WriteLine($"  context:  {compressed:N0}, plus the calls that search and restore");
+            Console.WriteLine($"  summary:  {summarized:N0} (average {summarized / Math.Max(count, 1):N0}), with summaries an eighth of each block");
+            return 0;
+        }
 
     case "prefix":
-    {
-        // Does the second call start exactly like the first, so the provider's prompt cache can be read? A scripted
-        // model searches once and then answers. No API call.
-        var stable = 0;
-        var count = 0;
-        var withSummaries = arguments.Optional("variant") == "summary";
-        await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
         {
-            var context = Bench.ContextOptions(maxContext, summarizer: withSummaries ? new EighthSummarizer() : null);
-            var recorder = new SearchOnceRecorder();
-            using var client = new ChatClientBuilder(recorder)
-                .UseFunctionInvocation(configure: invoker => invoker.AdditionalTools = [.. context.Tools])
-                .UseContextManagement(context)
-                .Build();
-            await client.GetResponseAsync(question.ToMessages(), new ChatOptions { Instructions = Bench.Instructions });
-            if (recorder.Calls.Count < 2)
+            // Does the second call start exactly like the first, so the provider's prompt cache can be read? A scripted
+            // model searches once and then answers. No API call.
+            var stable = 0;
+            var count = 0;
+            var withSummaries = arguments.Optional("variant") == "summary";
+            await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
             {
-                Console.WriteLine($"{question.Id}: only one call, nothing to compare.");
+                var context = Bench.ContextOptions(maxContext, summarizer: withSummaries ? new EighthSummarizer() : null);
+                var recorder = new SearchOnceRecorder();
+                using var client = new ChatClientBuilder(recorder)
+                    .UseFunctionInvocation(configure: invoker => invoker.AdditionalTools = [.. context.Tools])
+                    .UseContextManagement(context)
+                    .Build();
+                await client.GetResponseAsync(question.ToMessages(), new ChatOptions { Instructions = Bench.Instructions });
+                if (recorder.Calls.Count < 2)
+                {
+                    Console.WriteLine($"{question.Id}: only one call, nothing to compare.");
+                    count++;
+                    continue;
+                }
+
+                var first = recorder.Calls[0];
+                var second = recorder.Calls[1];
+                var same = first.Count <= second.Count && first.Zip(second).All(pair => Same(pair.First, pair.Second));
+                var firstDifference = first.Zip(second).TakeWhile(pair => Same(pair.First, pair.Second)).Count();
+                stable += same ? 1 : 0;
                 count++;
-                continue;
+                Console.WriteLine($"{question.Id}: first call {first.Count} messages, second {second.Count}, "
+                    + (same ? "same start" : $"differs at message {firstDifference}"));
             }
 
-            var first = recorder.Calls[0];
-            var second = recorder.Calls[1];
-            var same = first.Count <= second.Count && first.Zip(second).All(pair => Same(pair.First, pair.Second));
-            var firstDifference = first.Zip(second).TakeWhile(pair => Same(pair.First, pair.Second)).Count();
-            stable += same ? 1 : 0;
-            count++;
-            Console.WriteLine($"{question.Id}: first call {first.Count} messages, second {second.Count}, "
-                + (same ? "same start" : $"differs at message {firstDifference}"));
+            Console.WriteLine($"{stable} of {count} questions keep the start of the conversation between calls.");
+            return stable == count ? 0 : 1;
         }
-
-        Console.WriteLine($"{stable} of {count} questions keep the start of the conversation between calls.");
-        return stable == count ? 0 : 1;
-    }
 
     case "capture":
-    {
-        // The HTTP bodies the Anthropic client would send for one question, answered by a canned reply. No API call.
-        // With --forward yes the requests really go to the API (the key comes from ANTHROPIC_API_KEY) and cost money.
-        var forward = arguments.Optional("forward") == "yes";
-        var handler = new CaptureHandler(forward);
-        var client = forward
-            ? new AnthropicClient { HttpClient = new HttpClient(handler) }
-            : new AnthropicClient { ApiKey = "not-a-key", HttpClient = new HttpClient(handler) };
-        using var model = client.AsIChatClient("claude-haiku-5-5", Bench.MaxOutputTokens);
-        await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
         {
-            await Bench.AnswerOnlyAsync(model, "claude-haiku-5-5", question, maxContext);
-            break;
-        }
-
-        var outFolder = arguments.Required("out");
-        for (var i = 0; i < handler.Bodies.Count; i++)
-        {
-            File.WriteAllText(Path.Combine(outFolder, $"request-{i + 1}.json"), handler.Bodies[i]);
-            if (i < handler.Responses.Count)
+            // The HTTP bodies the Anthropic client would send for one question, answered by a canned reply. No API call.
+            // With --forward yes the requests really go to the API (the key comes from ANTHROPIC_API_KEY) and cost money.
+            var forward = arguments.Optional("forward") == "yes";
+            var handler = new CaptureHandler(forward);
+            var client = forward
+                ? new AnthropicClient { HttpClient = new HttpClient(handler) }
+                : new AnthropicClient { ApiKey = "not-a-key", HttpClient = new HttpClient(handler) };
+            using var model = client.AsIChatClient("claude-haiku-5-5", Bench.MaxOutputTokens);
+            await foreach (var question in LongMemEval.ReadAsync(data, ReadIds(arguments)))
             {
-                File.WriteAllText(Path.Combine(outFolder, $"response-{i + 1}.json"), handler.Responses[i]);
+                await Bench.AnswerOnlyAsync(model, "claude-haiku-5-5", question, maxContext);
+                break;
             }
-        }
 
-        Console.WriteLine($"{handler.Bodies.Count} requests written to {outFolder}.");
-        return 0;
-    }
+            var outFolder = arguments.Required("out");
+            for (var i = 0; i < handler.Bodies.Count; i++)
+            {
+                File.WriteAllText(Path.Combine(outFolder, $"request-{i + 1}.json"), handler.Bodies[i]);
+                if (i < handler.Responses.Count)
+                {
+                    File.WriteAllText(Path.Combine(outFolder, $"response-{i + 1}.json"), handler.Responses[i]);
+                }
+            }
+
+            Console.WriteLine($"{handler.Bodies.Count} requests written to {outFolder}.");
+            return 0;
+        }
 
     case "run":
         return await Bench.RunAsync(arguments, data, maxContext);
@@ -264,16 +264,16 @@ namespace MemoryBench
 
         public static ContextManagementOptions ContextOptions(
             int maxContext, EstimatingTokenCounter? counter = null, IChatClient? summarizer = null, string modelId = "claude-haiku-5-5") => new()
-        {
-            TokenCounter = counter ?? new EstimatingTokenCounter(),
-            MessageSummarizer = summarizer,
-            MessageSummarizerOptions = SummarizerOptions(modelId),
-            CompressOldMessages = true,
-            MaxContextTokens = maxContext,
-            // Compress down to 90% of the limit, so this variant sends about as much as truncation, which fills it.
-            CompressInBlocksOf = maxContext / 10,
-            KeepRecentMessages = 10,
-        };
+            {
+                TokenCounter = counter ?? new EstimatingTokenCounter(),
+                MessageSummarizer = summarizer,
+                MessageSummarizerOptions = SummarizerOptions(modelId),
+                CompressOldMessages = true,
+                MaxContextTokens = maxContext,
+                // Compress down to 90% of the limit, so this variant sends about as much as truncation, which fills it.
+                CompressInBlocksOf = maxContext / 10,
+                KeepRecentMessages = 10,
+            };
 
         // Thinking off and a fixed output limit, as for the answers. No cache: each block is sent once.
         public static ChatOptions SummarizerOptions(string modelId) => new()
@@ -282,7 +282,10 @@ namespace MemoryBench
             MaxOutputTokens = MaxSummaryTokens,
             RawRepresentationFactory = _ => new MessageCreateParams
             {
-                Model = modelId, MaxTokens = MaxSummaryTokens, Messages = [], Thinking = new ThinkingConfigDisabled(),
+                Model = modelId,
+                MaxTokens = MaxSummaryTokens,
+                Messages = [],
+                Thinking = new ThinkingConfigDisabled(),
             },
         };
 
@@ -415,7 +418,10 @@ namespace MemoryBench
                 Temperature = 0,
                 RawRepresentationFactory = _ => new MessageCreateParams
                 {
-                    Model = judge is null ? modelId : JudgeModel, MaxTokens = 10, Messages = [], Thinking = new ThinkingConfigDisabled(),
+                    Model = judge is null ? modelId : JudgeModel,
+                    MaxTokens = 10,
+                    Messages = [],
+                    Thinking = new ThinkingConfigDisabled(),
                 },
             };
             var (correct, judgeUsage) = error is null
@@ -466,12 +472,18 @@ namespace MemoryBench
                 RawRepresentationFactory = _ => variant is Variant.Context or Variant.Summary or Variant.Recall
                     ? new MessageCreateParams
                     {
-                        Model = modelId, MaxTokens = MaxOutputTokens, Messages = [],
-                        CacheControl = new CacheControlEphemeral(), Thinking = new ThinkingConfigDisabled(),
+                        Model = modelId,
+                        MaxTokens = MaxOutputTokens,
+                        Messages = [],
+                        CacheControl = new CacheControlEphemeral(),
+                        Thinking = new ThinkingConfigDisabled(),
                     }
                     : new MessageCreateParams
                     {
-                        Model = modelId, MaxTokens = MaxOutputTokens, Messages = [], Thinking = new ThinkingConfigDisabled(),
+                        Model = modelId,
+                        MaxTokens = MaxOutputTokens,
+                        Messages = [],
+                        Thinking = new ThinkingConfigDisabled(),
                     },
             };
 

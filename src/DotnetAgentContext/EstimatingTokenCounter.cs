@@ -6,7 +6,7 @@ namespace DotnetAgentContext;
 /// <summary>
 /// A cheap token counter that needs no tokenizer and no network. It counts characters and divides by
 /// <see cref="CharactersPerToken"/>, then corrects the result with the real usage the provider reports for each
-/// response (<see cref="Observe"/>). After a few responses the estimate follows the model actually in use.
+/// response (<see cref="Observe"/>). It rises at once when a response shows more tokens than estimated, and falls slowly.
 /// </summary>
 /// <remarks>
 /// Each image counts as <see cref="ImageTokens"/> before the correction, whatever its size. Audio, PDFs and other
@@ -32,8 +32,12 @@ public sealed class EstimatingTokenCounter : ITokenCounter
     /// <summary>The correction never goes outside this range, so one strange response cannot wreck the estimate.</summary>
     public const double MinimumCorrection = 0.5, MaximumCorrection = 3;
 
-    /// <summary>How much each new observation moves the correction. The rest is the previous value.</summary>
-    public const double LearningRate = 0.5;
+    /// <summary>
+    /// How much an observation lower than the correction moves it down. The rest is the previous value. An observation
+    /// higher than the correction replaces it at once, so the estimate errs on the high side: a request a little
+    /// smaller than the limit costs little, one over it may be refused.
+    /// </summary>
+    public const double FallRate = 0.2;
 
     /// <summary>
     /// The correction used until the first response reports real usage. Tokenizers differ: some models take about 4
@@ -98,9 +102,12 @@ public sealed class EstimatingTokenCounter : ITokenCounter
         var ratio = Math.Clamp(actualInputTokens / raw, MinimumCorrection, MaximumCorrection);
         lock (gate)
         {
-            // The first observation replaces the initial guess. Later ones are averaged in, so one odd response only
-            // moves the estimate halfway.
-            correction = observations == 0 ? ratio : ((1 - LearningRate) * correction) + (LearningRate * ratio);
+            // The first observation replaces the initial guess. A higher one replaces the correction too, as text
+            // denser in tokens than before (code after prose) would otherwise go over the limit. A lower one only
+            // pulls it down a little, so a few light responses do not undo it.
+            correction = observations == 0 || ratio > correction
+                ? ratio
+                : ((1 - FallRate) * correction) + (FallRate * ratio);
             observations++;
         }
     }
