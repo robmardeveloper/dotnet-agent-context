@@ -672,3 +672,52 @@ What holds on both families: `recall` beats the whole history, with the same rat
 Claude Haiku, both significant, at a third of the cost or less. What holds only on Claude Haiku: `recall` beating
 `summary` alone. gpt-6-luna does better than Claude Haiku with `summary` alone (167 against 137), which leaves recall
 less to win back.
+
+## Plan: the final version, measured again (written 2026-12-16, before the run)
+
+**Why.** Two changes came after the runs above: recent tool results are compressed too when the history does not fit,
+except the newest, and a last resort keeps every request within the limit, with results read back in parts
+(commits 79d2dc8 and aa58a5c). The unit tests and the 300 random conversations check them, but the tables in the README
+were measured before. This run measures the version that will be published, so the README shows its numbers and
+nothing else.
+
+**What runs.** Only what the library takes part in. `none` and Microsoft's reducer do not use the library, so their
+results stand.
+
+| Part | What | Runs | Estimate, from the earlier runs |
+|---|---|---|---|
+| A | Coding tasks 06 and 07, variant `context`, limit 20,000, thinking off, Claude Haiku 5.5 | 6 | about $0.25 |
+| B | MemoryAgentBench, 300 questions, `summary` and `recall` sharing one store, Claude Haiku 5.5 | 600 answers | about $2.50 |
+| C | The same on gpt-6-luna, data kept in Europe | 600 answers | about $1.30 |
+| | **Total** | | **about $4.05** |
+
+The 200 held-out questions are not run again. They checked that recall was not tuned to the 300 questions, and these
+changes do not touch recall.
+
+**Steps.**
+
+1. Prices read again on the day from the Anthropic and OpenAI pricing pages, whole, with the long prompt tiers.
+2. A rehearsal with `-DryRun` for B, free, to check the estimate and that no request goes over the limit. If it gives
+   more than $3.50 for B, the run stops and the plan is revised.
+3. A, then B, then C. Each with its own cap: $0.60, $3.50 and $2. In all, no more than $6.10. The program stops
+   starting new questions at its cap. Anthropic's account is prepaid, OpenAI's too with auto-reload off.
+
+**Targets and predictions, written now.**
+
+- **No request over the limit** in B and C, by the library's count. Requests over by the provider's count are
+  reported with their size. Prediction: none by the library's count, and at most a few by the provider's, by less than
+  3%, as before.
+- **The same right answers, within chance.** Paired with the earlier run of the same variant and model, exact McNemar
+  test: no significant difference (p ≥ 0.05). At temperature 0 most answers come out the same, since most requests fit
+  without the last resort. Prediction: within 5 answers of 137 and 164 on Claude Haiku, and of 167 and 182 on
+  gpt-6-luna.
+- **Coding tasks:** 6 of 6 passed, as before. The largest request in task 06, 53,000 tokens before, now within 20,000.
+  Prediction: met. The agent reads the long test log back in parts, so it may make more calls and cost a little more.
+
+**What the README does with the result.**
+
+- If the targets are met, the tables show the new numbers, the note about the 54,000 token request goes, and the first
+  limit about task 06 says what was measured.
+- If a variant is significantly worse, the README says so with both numbers, and the cause is looked for before
+  publishing.
+- If a coding task fails, the README shows it and why.
