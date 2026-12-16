@@ -721,3 +721,60 @@ changes do not touch recall.
 - If a variant is significantly worse, the README says so with both numbers, and the cause is looked for before
   publishing.
 - If a coding task fails, the README shows it and why.
+
+## Results: the final version, measured again (2026-12-16)
+
+Prices read again on the day from both pricing pages, unchanged. The rehearsal for B estimated $2.02, with no request
+over the limit. Real cost: A $0.26, B $1.10, C $1.22, **$2.58 in all**, against $4.05 estimated and $6.10 of caps. No
+errors. Results in `bench/results/final-coding-20261216.csv`, `final-haiku-20261216.jsonl` and
+`final-openai-20261216.jsonl`.
+
+**A, coding tasks 06 and 07, `context`.**
+
+| Task | Passed | Model calls | Largest request (provider's count) | Cost |
+|---|---|---|---|---|
+| 06 | 3 of 3 | 17 to 26 | 19,805 to 20,275 | $0.086 |
+| 07 | 2 of 3 | 25 to 35 | 21,237 to 21,240 | $0.171 |
+
+- The largest request went from 53,000 tokens to 21,240, with a limit of 20,000. 20 of 149 requests were over by the
+  provider's count, by 6.2% at most. The estimate comes from characters and learns the ratio from the last responses.
+  Code has fewer characters per token than prose, so on these tasks it runs a little short. Tool definitions are
+  counted.
+- The failed run of 07 left out the floodlight rule of court 3, which sits in the middle of the price list (hidden test:
+  43.50 expected, 41.30 given). The agent read the whole file at the start and made 10 restores, so the rule was within
+  its reach. With 3 runs this cannot be told apart from a slip of the model. Before, `context` passed 6 of 6.
+
+**B, Claude Haiku 5.5, 300 questions.**
+
+| Variant | Before | Now | Only now / only before | McNemar p | Largest request |
+|---|---|---|---|---|---|
+| `summary` | 137 | 114 | 29 / 52 | 0.014 | 48,047 |
+| `recall` | 164 | 176 | 39 / 27 | 0.18 | 47,756 |
+
+**C, gpt-6-luna, 300 questions.**
+
+| Variant | Before | Now | Only now / only before | McNemar p | Largest request |
+|---|---|---|---|---|---|
+| `summary` | 167 | 178 | 43 / 32 | 0.25 | 35,710 (54,141 before) |
+| `recall` | 182 | 182 | 35 / 35 | 1 | 34,887 |
+
+**Why `summary` on Claude Haiku went down.** Not the library. A rehearsal with no API call, run on the version
+measured before (f726508) and on this one, sends the same 600 requests: the same compressions, model calls, searches and
+restores. The only difference is 123 tokens per call, the longer description of `context_restore`. The last resort
+never acted on these conversations. What changes between runs is the summaries: the model writes them once per
+history, and not the same way twice. The loss sits in two of the five histories (mab-21 from 29 to 15, mab-20 from 32 to
+23), while mab-18 went up from 24 to 29. A weak summary of one history pulls down all its questions together, so the 300
+questions are not 300 independent draws, and the McNemar test overstates the certainty. `recall`, which uses the same
+summaries, went up, because it brings back the original lines.
+
+**Against the targets written before the run:**
+
+- No request over the limit: met on C, where the request of 54,141 tokens is gone. On B one request reached 48,047
+  tokens by the provider's count, 0.1% over. On A, 6.2% over at most (see above). By the library's count, none.
+- The same right answers within chance: met for `recall` on both models and for `summary` on gpt-6-luna. Not met for
+  `summary` on Claude Haiku, for the reason above.
+- Coding tasks 6 of 6: not met, 5 of 6.
+
+What the README takes from this: `recall` is the setting to recommend, steady across runs and models (164 and 176 of 300
+on Claude Haiku, 182 and 182 on gpt-6-luna, against 136 and 152 for the whole history). `summary` alone depends on how
+well the model writes each history's summaries, and on Claude Haiku it gave 137 and 114 in two runs.
