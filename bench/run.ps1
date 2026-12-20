@@ -9,7 +9,7 @@ the run used and cost.
 
 This calls the Anthropic API and costs money. The prices are parameters on purpose: take them from the
 pricing page on the day you run it. The script stops starting new runs once the spend reaches -BudgetUsd.
-The API key is read from -KeyFile into this process only.
+The API key comes from ANTHROPIC_API_KEY, or from -KeyFile into this process only.
 #>
 param(
     [string[]] $Tasks,
@@ -23,7 +23,7 @@ param(
     [Parameter(Mandatory)] [double] $CacheWritePerMTok,
     [Parameter(Mandatory)] [double] $OutputPerMTok,
     [Parameter(Mandatory)] [double] $BudgetUsd,
-    [string] $KeyFile = 'C:\kit-secrets\api-key.txt',
+    [string] $KeyFile = '',
     [string] $Out
 )
 
@@ -35,7 +35,7 @@ if (-not $Out) {
 }
 Import-Module (Join-Path $PSScriptRoot 'Bench.psm1') -Force
 
-$env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim()
+if ($KeyFile) { $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim() } elseif (-not $env:ANTHROPIC_API_KEY) { throw 'Set ANTHROPIC_API_KEY or pass -KeyFile' }
 
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $agentProject = Join-Path $repoRoot 'samples\AgentConsole\AgentConsole.csproj'

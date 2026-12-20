@@ -8,14 +8,14 @@ model writes once and reuses. The originals stay in a store, and before each ans
 words of the question and puts the best lines in front of the model. Nothing is lost for good: the model can read
 anything back with a tool.
 
-It is one line in an `IChatClient` pipeline. On MemoryAgentBench, five conversations of about 530,000 tokens each with
-300 questions, it got more answers right than sending the whole history, on two model families, at a third of the cost
-or less:
+It is one line in an `IChatClient` pipeline. On MemoryAgentBench, five conversations of about 530,000 tokens each,
+it got more of the 300 questions about the conversations right than sending the whole history, on two model families,
+at a third of the cost or less. Right answers out of 300:
 
-| Model | Whole history | This library (summaries and recall) | Paired comparison | Cost against the whole history |
-|---|---|---|---|---|
-| Claude Haiku 5.5 | 136 of 300 | **176 of 300** | 70 against 30, p = 0.0001 | $0.88 against $9.84 |
-| OpenAI gpt-6-luna | 152 of 300 | **182 of 300** | 64 against 34, p = 0.003 | $0.82 against $2.60 |
+| Model | Whole history | This library | Cost of the run |
+|---|---|---|---|
+| Claude Haiku 5.5 | 136 | **176** (164 in another run) | $0.88 against $9.84 |
+| OpenAI gpt-6-luna | 152 | **182** (also 182 in another run) | $0.82 against $2.60 |
 
 How that was measured, and where it does not help, is below.
 
@@ -36,6 +36,9 @@ What this project adds:
   their own judge model, so they compare the variants with each other, not with billion-context's numbers.
 
 ## How to use it
+
+It is not on NuGet yet. Clone the repository and reference `src/DotnetAgentContext` from your project. It needs
+.NET 10 and works with any `IChatClient` from Microsoft.Extensions.AI.
 
 ```csharp
 var context = new ContextManagementOptions
@@ -70,91 +73,13 @@ the model reads them back when it needs them. That part is cheap, but on coding 
 
 ## How it works
 
-1. **Count.** Before each call to the model, it estimates the tokens of the history. The estimate starts at
-   4 characters per token and corrects itself with the real usage each response reports.
-2. **Compress.** Above `MaxContextTokens`, old tool results are replaced, oldest first, with a summary like this:
-
-   ```
-   [ctx-3f9a1c2b] Compressed result of read_file({"path":"src/Pricing/PriceList.cs"}): 341 lines, about 7200 tokens saved.
-      1: namespace CourtBookings.Domain.Pricing;
-      ... (the first 6 lines and the last 6, with how many were left out in between)
-   [Call context_restore with id "ctx-3f9a1c2b" to get the full text.]
-   ```
-
-   Long arguments of old tool calls (a whole file passed to `write_file`) are compressed the same way.
-   The summary is built without calling any model, so it costs nothing.
-3. **Get it back.** Two tools are added for the model:
-   - `context_restore(id, fromLine, fromColumn)` returns the full text, in parts of at most a quarter of
-     `MaxContextTokens`, counted with the counter in use. Each part says which lines it holds and how to ask for the
-     next, so reading back a huge result never fills the context by itself. A single line longer than a part, such as
-     minified JSON, comes in pieces, and `fromColumn` says where the next piece starts.
-   - `context_search(query)` finds lines in everything that was compressed. With an empty query it lists the 50 most
-     recent items and says how many there are in all.
-4. **Keep the cache.** Providers bill a repeated prefix at a tenth of the price. A summary is always the same for
-   the same result, and it compresses in blocks, so the prefix changes once per block and not on every turn.
-5. **Old messages, with `CompressOldMessages`.** Old user and assistant messages are compressed in blocks of about
-   16,000 characters. With a `MessageSummarizer`, a model writes a summary of each block once, and it is stored and
-   reused on every later turn. When the summaries no longer fit in the limit, the oldest are merged in groups of 8.
-   The original messages stay in the store, so search and restore still reach them.
-6. **Recall, with `RecallLines`.** Before each call, the library searches the stored originals for the words of the
-   last user message (BM25 ranking with light stemming) and adds the best lines to that message, each with the id of
-   its block. The model gets the exact words without having to decide to search, and can restore the block behind a
-   line if it needs more.
-7. **Metrics.** OpenTelemetry counters and histograms under the meter `DotnetAgentContext`: tokens before and after,
-   tokens saved, compressions, restores and searches, and `context.over_limit` for the requests that did not fit
-   (see below). That counter has a tag `source`: `estimate` before sending, `reported` when the provider's figure
-   comes back over. A request can count once with each.
-
-Images count as 1,600 tokens each, whatever their size, which is about what a large image costs with the main
-providers. PDF and audio attachments are not counted.
-
-## What it guarantees
-
-**Every request the model receives fits `MaxContextTokens` by the library's count, or it is signalled.**
-
-When the usual compression is not enough, a last resort runs, in this order, and stops as soon as the history fits:
-
-1. The recent tool results are compressed, except the newest.
-2. With `CompressOldMessages`, the recent messages are compressed too, up to the user's last message, small blocks
-   included.
-3. The newest result is compressed, unless it is a part read back with `context_restore`. The model reads it back
-   in parts.
-4. Every result but the newest becomes one line with its id. Then the oldest rounds of tool calls are replaced by one
-   note with the ids of their results and one id that gives the calls with their arguments.
-5. With `CompressOldMessages`, one more pass over the conversation, now that the tool rounds no longer split it into
-   small pieces. This pass makes stubs only and never calls the `MessageSummarizer`: the notes it works on change on
-   every request, so a written summary would be paid for and not reused.
-
-Nothing written is lost at any step: every original stays in the store, and every id the model sees leads to it with
-`context_restore`, in parts if it is long. The one exception is images and files in old messages, which the last
-resort replaces with a mark saying what was there. The price is the prompt cache and the store. These steps change
-recent messages, so the requests where they act read less of the cache, and the store keeps a new copy of what they
-compress each time.
-
-What is never compressed: the instructions, the tool definitions, the user's last message, and the newest tool
-result of the current turn when it is a part read back with `context_restore`. If they alone are over the limit, the
-request goes over. Then:
-
-- The counter `context.over_limit` goes up, with the tag `source` set to `estimate`.
-- With `ThrowWhenOverLimit = true`, the library throws `ContextLimitExceededException` instead, with the figures,
-  and sends nothing.
-- If the model then reports more input tokens than the limit, the same counter goes up with `source` set to
-  `reported`.
-
-**Conversations fit only with `CompressOldMessages`.** Without it, user and assistant messages are never compressed,
-so a long chat goes over the limit and is signalled.
-
-**How it is checked.** Besides the unit tests, where each fix has a test that fails without it, 300 random
-conversations run on every build, each from a fixed seed so a failure can be replayed. The limits and settings are
-random, and a third of the conversations with `CompressOldMessages` have a model writing summaries. There are long
-messages, images, rounds of up to 30 tool calls at once, results from empty to bigger than the limit, single lines
-longer than a whole part, and the model reading back with `context_restore`. On every request the test checks
-that the user's last message arrives whole and that every id the model sees is in the store. At the end it reads
-back everything stored, part after part, and compares it with the original. With `CompressOldMessages` on, 17 of
-3,788 requests went over the limit. In each of those, the instructions, the tools and the current turn took more than
-nine tenths of the limit by themselves, and the test fails if that is not the case.
-
-The count is the library's estimate, not the provider's tokenizer. See the limits below.
+Before each call it estimates the tokens of the history. Above `MaxContextTokens`, old tool results become a short
+summary built without a model, and old messages become summaries a model writes once and the library reuses, in
+blocks, so the provider's prompt cache still works. Every original stays in a store, and every id the model sees
+leads back to it with `context_restore`, in parts if it is long. With `RecallLines`, the best matching stored lines
+are added before each answer. Every request fits the limit by the library's count, or it is signalled with a metric
+or an exception. The details, the guarantees and the 300 random conversations that check them on every build are in
+[docs/design.md](docs/design.md).
 
 ## The measurement
 
@@ -165,7 +90,8 @@ long conversations of about 110 sessions and 530,000 tokens each, and asks 60 qu
 That is how the library is meant to be used: a long chat where summaries written once serve every later question.
 
 - **Models:** Claude Haiku 5.5 and OpenAI's gpt-6-luna. Each one answers and writes its own summaries. A Claude Haiku
-  5.5 judge grades every answer.
+  5.5 judge grades every answer. The same judge grades every variant of a model, so the comparison within a model is
+  fair.
 - **Limit:** 48,000 tokens, blocks of 16,000 characters, the last 10 messages kept as they are.
 - **Variants:**
   - `none`: the whole history, which fits in both models' window of about 1 million tokens.
@@ -185,7 +111,7 @@ each run. Costs include the summaries and the judge.
 | summary + recall | **176** and 164 (two runs) | $0.88 | **182** and 182 (two runs) | $0.82 | 21k to 27k tokens |
 
 Paired on the same questions (exact McNemar test, ratio of right answers with a 95% bootstrap interval), with the last
-run of each:
+run of each (176 on Claude Haiku, whose other run gave 164):
 
 - **Summary and recall against the whole history:** on Claude Haiku 70 questions only the library got right and 30
   only the whole history, p = 0.0001, ratio 1.29 (1.14 to 1.47). On gpt-6-luna 64 against 34, p = 0.003, ratio 1.20
@@ -207,7 +133,8 @@ What this says:
   about as good as the whole history and one worse. A rehearsal with no API call checked that the library sent the
   same requests in both runs: only the summaries differed. Recall uses the same summaries and does not suffer, because
   it brings back the original lines.
-- **The gain is in single facts said once.** Over the 500 Claude Haiku questions, questions about something the user
+- **The gain is in single facts said once.** Over the 500 Claude Haiku questions (the 300 of the benchmark and the
+  200 nobody looked at), questions about something the user
   said went from 38 to 60 of 70 with recall, about something the assistant said from 22 to 51 of 56. Questions that
   need several sessions put together, a date worked out or an updated fact gain little. Recall finds lines, it does not
   reason across them.
@@ -266,7 +193,7 @@ The predictions were written before the runs, in [docs/measurement-plan.md](docs
     -InputPerMTok 0.10 -CacheReadPerMTok 0.01 -CacheWritePerMTok 0.125 -OutputPerMTok 0.50 -BudgetUsd 1
 ```
 
-The API key is read from a file into that process only (`-KeyFile`). The script stops starting new runs once the
+The API key comes from `ANTHROPIC_API_KEY`, or from a file read into that process only (`-KeyFile`). The script stops starting new runs once the
 budget is spent, and writes one CSV row per run to `bench/results`.
 
 The long conversation run needs the Accurate_Retrieval file of MemoryAgentBench (from
@@ -284,8 +211,8 @@ python -I bench/memory/mab-convert.py <path>/Accurate_Retrieval-00000-of-00001.p
 Requests over 100,000 tokens are billed at a higher rate, so take that tier from the pricing page too. Only `none`
 reaches it here.
 
-To run it on OpenAI, add `-Provider openai -Model gpt-6-luna` and OpenAI's prices. The key is read from
-`-OpenAIKeyFile`, and the judge stays Claude Haiku. gpt-6-luna bills prompts over 272,000 tokens at 2 times the input
+To run it on OpenAI, add `-Provider openai -Model gpt-6-luna` and OpenAI's prices. The key comes from
+`OPENAI_API_KEY` or `-OpenAIKeyFile`, and the judge stays Claude Haiku. gpt-6-luna bills prompts over 272,000 tokens at 2 times the input
 price and 1.5 times the output price (`-LongPromptFrom 272000 -LongPriceFactor 2 -LongOutputFactor 1.5`). Projects
 with data kept in Europe need `-Endpoint https://eu.api.openai.com/v1`, which costs 10% more.
 

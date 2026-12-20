@@ -583,8 +583,8 @@ the two readings. Only `none` reaches it.
 **Changes to the bench, with no change to the library:**
 
 1. A `--provider openai` option. The answering model and the summaries go through Microsoft's
-   `Microsoft.Extensions.AI.OpenAI` package, with the key read from `C:\kit-secrets\openai-key.txt` into the process
-   only. The judge keeps its own Anthropic client.
+   `Microsoft.Extensions.AI.OpenAI` package, with the key read from `OPENAI_API_KEY` or a key file into the
+   process only. The judge keeps its own Anthropic client.
 2. Prices with separate long-prompt factors for input and output (2 and 1.5 here). Today one factor covers both.
 3. Reasoning set to its lowest setting, as thinking was off for Claude Haiku. Reasoning tokens are billed as output,
    so the report will give them apart.

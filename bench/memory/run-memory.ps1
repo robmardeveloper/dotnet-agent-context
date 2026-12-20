@@ -6,7 +6,7 @@ Runs the LongMemEval measurement described in docs/memory-plan.md and docs/summa
 Builds samples/MemoryBench and runs it over the selected questions. This calls the Anthropic API and costs money.
 The prices are parameters on purpose: take them from the pricing page on the day you run it. The program stops
 starting new questions once the spend reaches -BudgetUsd, and skips what -Out already has, so a stopped run carries
-on without paying twice. The API key is read from -KeyFile into this process only.
+on without paying twice. The API key comes from ANTHROPIC_API_KEY, or from -KeyFile into this process only.
 #>
 param(
     [Parameter(Mandatory)] [string] $Data,
@@ -24,11 +24,11 @@ param(
     [Parameter(Mandatory)] [double] $LongPriceFactor,
     [Parameter(Mandatory)] [double] $BudgetUsd,
     [string] $LearnFrom = '',
-    [string] $KeyFile ='C:\kit-secrets\api-key.txt'
+    [string] $KeyFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim()
+if ($KeyFile) { $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim() } elseif (-not $env:ANTHROPIC_API_KEY) { throw 'Set ANTHROPIC_API_KEY or pass -KeyFile' }
 
 $project = Join-Path $PSScriptRoot '..\..\samples\MemoryBench\MemoryBench.csproj'
 $inv = [Globalization.CultureInfo]::InvariantCulture

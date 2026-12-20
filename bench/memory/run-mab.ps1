@@ -5,8 +5,8 @@ Runs the MemoryAgentBench long conversation measurement described in docs/summar
 .DESCRIPTION
 This calls the Anthropic API and costs money. Take the prices from the pricing page on the day you run it, including
 the tier for long prompts. The program stops starting new questions once the spend reaches -BudgetUsd, and skips what
--Out already has. The API key is read from -KeyFile into this process only. With -DryRun nothing leaves the machine.
-With -Provider openai the answers and the summaries go to OpenAI, with the key from -OpenAIKeyFile, and the judge stays
+-Out already has. The API key comes from ANTHROPIC_API_KEY, or from -KeyFile into this process only. With -DryRun nothing leaves the machine.
+With -Provider openai the answers and the summaries go to OpenAI, with the key from OPENAI_API_KEY or -OpenAIKeyFile, and the judge stays
 Claude Haiku 5.5. -LongOutputFactor is the output price factor of long prompts, when it differs from -LongPriceFactor.
 #>
 param(
@@ -28,13 +28,13 @@ param(
     [int] $PerContext = 60,
     [Parameter(Mandatory)] [double] $BudgetUsd,
     [switch] $DryRun,
-    [string] $KeyFile = 'C:\kit-secrets\api-key.txt',
-    [string] $OpenAIKeyFile = 'C:\kit-secrets\openai-key.txt'
+    [string] $KeyFile = '',
+    [string] $OpenAIKeyFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $DryRun) { $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim() }
-if ($Provider -eq 'openai') { $env:OPENAI_API_KEY = (Get-Content $OpenAIKeyFile -Raw).Trim() }
+if (-not $DryRun) { if ($KeyFile) { $env:ANTHROPIC_API_KEY = (Get-Content $KeyFile -Raw).Trim() } elseif (-not $env:ANTHROPIC_API_KEY) { throw 'Set ANTHROPIC_API_KEY or pass -KeyFile' } }
+if ($Provider -eq 'openai') { if ($OpenAIKeyFile) { $env:OPENAI_API_KEY = (Get-Content $OpenAIKeyFile -Raw).Trim() } elseif (-not $env:OPENAI_API_KEY) { throw 'Set OPENAI_API_KEY or pass -OpenAIKeyFile' } }
 
 $project = Join-Path $PSScriptRoot '..\..\samples\MemoryBench\MemoryBench.csproj'
 $inv = [Globalization.CultureInfo]::InvariantCulture
